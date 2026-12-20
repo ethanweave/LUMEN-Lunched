@@ -1,0 +1,40 @@
+{
+  "name": "lumen-launcher",
+  "private": true,
+  "version": "0.8.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ethanweave/LUMEN-Lunched.git"
+  },
+  "homepage": "https://github.com/ethanweave/LUMEN-Lunched#readme",
+  "bugs": {
+    "url": "https://github.com/ethanweave/LUMEN-Lunched/issues"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.2.8",
+    "@fontsource-variable/noto-sans-sc": "^5.2.8",
+    "@tauri-apps/api": "^2.9.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.18",
+    "@tauri-apps/cli": "^2.9.4",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.2",
+    "tailwindcss": "^4.1.18",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.1"
+  },
+  "packageManager": "pnpm@11.25.0"
+}

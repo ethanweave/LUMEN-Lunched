@@ -1,0 +1,40 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="shell" x1="160" y1="80" x2="880" y2="960" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1B342B"/>
+      <stop offset=".56" stop-color="#0B1915"/>
+      <stop offset="1" stop-color="#050D0B"/>
+    </linearGradient>
+    <linearGradient id="light" x1="220" y1="238" x2="814" y2="560" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#DFFF95"/>
+      <stop offset=".48" stop-color="#A8F57A"/>
+      <stop offset="1" stop-color="#50D1A4"/>
+    </linearGradient>
+    <linearGradient id="side" x1="520" y1="490" x2="820" y2="840" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#70EDB7"/>
+      <stop offset="1" stop-color="#257F65"/>
+    </linearGradient>
+    <radialGradient id="warm" cx="0" cy="0" r="1" gradientTransform="translate(716 282) rotate(90) scale(330)">
+      <stop stop-color="#CFFF85" stop-opacity=".19"/>
+      <stop offset="1" stop-color="#CFFF85" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="34"/>
+    </filter>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="34" stdDeviation="34" flood-color="#000" flood-opacity=".42"/>
+    </filter>
+  </defs>
+  <rect x="38" y="38" width="948" height="948" rx="248" fill="url(#shell)"/>
+  <rect x="38" y="38" width="948" height="948" rx="248" fill="url(#warm)"/>
+  <rect x="55" y="55" width="914" height="914" rx="232" fill="none" stroke="#FFF" stroke-opacity=".14" stroke-width="14"/>
+  <circle cx="710" cy="290" r="66" fill="#C8FF80" fill-opacity=".52" filter="url(#glow)"/>
+  <circle cx="710" cy="290" r="43" fill="#DCFF9E"/>
+  <g filter="url(#shadow)">
+    <path d="M204 414 512 234l308 180-308 180-308-180Z" fill="url(#light)"/>
+    <path d="M204 414 512 594v260L204 684V414Z" fill="#235D49"/>
+    <path d="M512 594 820 414v270L512 854V594Z" fill="url(#side)"/>
+    <path d="m365 468 147 86 147-86v98l-147 86-147-86v-98Z" fill="#091A16" fill-opacity=".88"/>
+    <path d="M204 414 512 234l308 180M512 594v260" fill="none" stroke="#FFF" stroke-opacity=".18" stroke-width="8"/>
+  </g>
+</svg>

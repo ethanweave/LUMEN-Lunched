@@ -1,0 +1,12 @@
+{
+  "name": "launcher-hero-art",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "render": "node render.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.56.1",
+    "three": "^0.181.1"
+  }
+}
