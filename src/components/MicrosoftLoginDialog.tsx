@@ -60,7 +60,7 @@ const authSteps: Array<{
 ];
 
 const secondaryButtonClass =
-  "flex h-10 items-center justify-center gap-2 rounded-[13px] border border-white/10 bg-white/[0.035] px-4 text-[10px] font-semibold text-white/58 transition hover:bg-white/[0.075] hover:text-white disabled:cursor-wait disabled:opacity-45";
+  "button";
 
 async function copyToClipboard(value: string) {
   try {
@@ -422,7 +422,7 @@ export function MicrosoftLoginDialog({
 
   return createPortal(
     <div
-      className="launch-overlay fixed inset-0 z-[86] grid place-items-center px-5 py-5"
+      className="modal-backdrop z-[86]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="microsoft-login-title"
@@ -431,69 +431,61 @@ export function MicrosoftLoginDialog({
         type="button"
         tabIndex={-1}
         aria-label="关闭 Microsoft 登录窗口"
-        className="absolute inset-0 cursor-default bg-[#020807]/80 backdrop-blur-[12px]"
+        className="absolute inset-0 cursor-default"
         onClick={closeDialog}
       />
 
-      <div className="launch-dialog-enter view-scroll relative max-h-[calc(100vh-36px)] w-full max-w-[650px] overflow-y-auto rounded-[30px] border border-white/13 bg-[#081410]/96 shadow-[0_42px_140px_rgba(0,0,0,.74),inset_0_1px_0_rgba(255,255,255,.1)] backdrop-blur-[34px]">
-        <div className="relative overflow-hidden border-b border-white/[0.07] px-6 pt-6 pb-5">
-          <div className="pointer-events-none absolute -top-24 -right-16 size-64 rounded-full bg-[#55dca8]/10 blur-[80px]" />
-          <div className="pointer-events-none absolute -bottom-20 -left-12 size-52 rounded-full bg-[#b8ff80]/[0.065] blur-[70px]" />
-          <button
-            type="button"
-            aria-label="关闭 Microsoft 登录窗口"
-            onClick={closeDialog}
-            className="absolute top-5 right-5 z-10 grid size-9 place-items-center rounded-full border border-white/11 bg-black/24 text-white/58 transition hover:bg-white/10 hover:text-white"
-          >
-            <X size={16} strokeWidth={1.8} />
-          </button>
-          <div className="relative flex items-start gap-4 pr-12">
-            <span className="grid size-[52px] shrink-0 place-items-center rounded-[18px] border border-[#c8ff96]/18 bg-[#a8f57a]/8 text-[#d2ffa2] shadow-[0_16px_36px_rgba(0,0,0,.25)]">
+      <div className="modal-panel launch-dialog-enter relative z-10 flex max-h-[calc(100vh-48px)] w-full max-w-[650px] flex-col">
+        <div className="modal-header shrink-0">
+          <div className="flex min-w-0 items-start gap-4 pr-8">
+            <span className="empty-state-icon size-12 shrink-0">
               {mode === "browser" ? (
-                <Globe2 size={23} strokeWidth={1.7} />
+                <Globe2 size={21} strokeWidth={1.8} />
               ) : (
-                <Smartphone size={23} strokeWidth={1.7} />
+                <Smartphone size={21} strokeWidth={1.8} />
               )}
             </span>
             <div>
-              <div className="flex items-center gap-2 text-[9px] font-bold tracking-[0.18em] text-[#c8fb98]/72">
-                <span className="size-1.5 rounded-full bg-[#b8ff7f] shadow-[0_0_9px_#b8ff7f]" />
-                {mode === "browser"
-                  ? "MICROSOFT OAUTH / BROWSER PKCE"
-                  : "MICROSOFT OAUTH / DEVICE CODE"}
-              </div>
               <h2
                 id="microsoft-login-title"
-                className="mt-1.5 text-[24px] leading-tight font-semibold tracking-[-0.03em] text-white"
+                className="text-[22px] leading-tight font-semibold text-primary"
               >
-                连接 Microsoft 账号
+                登录 Microsoft 账号
               </h2>
-              <p className="mt-1.5 max-w-[470px] text-[10px] leading-5 text-white/42">
+              <p className="subtitle mt-1.5 max-w-[480px]">
                 {mode === "browser"
-                  ? "登录将在系统默认浏览器中完成，授权后会自动返回 LUMEN；不会在此窗口要求输入密码。"
+                  ? "登录将在系统默认浏览器中完成，授权后自动返回 LUMEN；不会在此窗口要求输入密码。"
                   : "在另一台设备或浏览器中输入一次性代码完成授权，此窗口会自动等待验证结果。"}
               </p>
             </div>
           </div>
+          <button
+            type="button"
+            aria-label="关闭 Microsoft 登录窗口"
+            onClick={closeDialog}
+            className="icon-button"
+          >
+            <X size={16} strokeWidth={1.8} />
+          </button>
         </div>
 
         {error ? (
-          <div className="px-6 pt-5 pb-6">
-            <div className="rounded-[20px] border border-[#ff9585]/18 bg-[#ff7d6c]/[0.065] p-5">
-              <span className="grid size-11 place-items-center rounded-[15px] bg-[#ff7d6c]/12 text-[#ffb2a7]">
-                <AlertTriangle size={20} />
+          <div className="modal-body min-h-0 flex-1 overflow-y-auto">
+            <div className="rounded-[var(--radius-medium)] border border-danger bg-sunken p-4">
+              <span className="grid size-10 place-items-center rounded-[var(--radius-small)] border border-border bg-surface text-danger">
+                <AlertTriangle size={18} />
               </span>
-              <h3 className="mt-3.5 text-[17px] font-semibold tracking-[-0.02em] text-white">
+              <h3 className="mt-3 text-[17px] font-semibold text-primary">
                 无法完成 Microsoft 登录
               </h3>
               <p
                 role="alert"
-                className="mt-2 whitespace-pre-wrap text-[10px] leading-5 text-[#ffc7be]"
+                className="mt-2 break-words whitespace-pre-wrap text-[13px] leading-5 text-danger"
               >
                 {error}
               </p>
-              <p className="mt-2 text-[9px] leading-4 text-white/32">
-                登录错误不会包含或显示任何 Access Token、Refresh Token 或密码。
+              <p className="field-help">
+                错误信息不会包含 Access Token、Refresh Token 或密码。
               </p>
             </div>
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
@@ -513,14 +505,14 @@ export function MicrosoftLoginDialog({
                 <button
                   type="button"
                   onClick={closeDialog}
-                  className="h-11 rounded-[15px] border border-white/10 bg-white/[0.035] px-5 text-[11px] font-semibold text-white/64 transition hover:bg-white/[0.075] hover:text-white"
+                  className="button"
                 >
                   关闭
                 </button>
                 <button
                   type="button"
                   onClick={retryLogin}
-                  className="flex h-11 items-center gap-2 rounded-[15px] bg-[#b8ff80] px-5 text-[11px] font-bold text-[#0a1b13] transition hover:bg-[#c9ff98]"
+                  className="button button-primary"
                 >
                   <RefreshCw size={14} />
                   {mode === "browser" ? "重试网页登录" : "重试设备代码登录"}
@@ -529,17 +521,16 @@ export function MicrosoftLoginDialog({
             </div>
           </div>
         ) : starting || (mode === "browser" ? !browserSession : !deviceSession) ? (
-          <div className="flex h-[320px] flex-col items-center justify-center px-6 text-center">
-            <span className="relative grid size-16 place-items-center rounded-[22px] border border-[#c8ff96]/16 bg-[#a8f57a]/7 text-[#d0ffa0]">
-              <LoaderCircle size={27} className="animate-spin" />
-              <span className="absolute -inset-1 rounded-[25px] border border-[#b8ff80]/12" />
+          <div className="modal-body flex min-h-[300px] flex-1 flex-col items-center justify-center text-center">
+            <span className="empty-state-icon size-14">
+              <LoaderCircle size={24} className="animate-spin" />
             </span>
-            <strong className="mt-4 text-[15px] font-semibold text-white/90">
+            <strong className="mt-4 text-[15px] font-semibold text-primary">
               {mode === "browser"
                 ? "正在创建浏览器登录会话"
                 : "正在向 Microsoft 请求设备代码"}
             </strong>
-            <span className="mt-1.5 text-[10px] text-white/38">
+            <span className="meta mt-1.5">
               {mode === "browser"
                 ? "即将打开系统默认浏览器中的 Microsoft 官方登录页面…"
                 : "即将显示一次性代码与官方登录页面…"}
@@ -547,30 +538,28 @@ export function MicrosoftLoginDialog({
             <button
               type="button"
               onClick={closeDialog}
-              className="mt-5 h-10 rounded-[13px] border border-white/10 bg-white/[0.035] px-5 text-[10px] font-semibold text-white/54 transition hover:bg-white/[0.075] hover:text-white"
+              className="button mt-5"
             >
               取消
             </button>
           </div>
         ) : (
-          <div className="px-6 pt-5 pb-6">
-            <div className="rounded-[20px] border border-[#c8ff96]/14 bg-gradient-to-br from-[#a8f57a]/[0.075] to-[#4bc9a1]/[0.025] p-4">
+          <div className="modal-body page-scroll min-h-0 flex-1 overflow-y-auto">
+            <div className="border-b border-border pb-4">
               <div className="flex items-center justify-between gap-3">
-                <span className="flex items-center gap-2 text-[9px] font-bold tracking-[0.15em] text-[#c9fb98]/72">
+                <span className="flex items-center gap-2 text-[13px] font-semibold text-primary">
                   {mode === "browser" ? (
-                    <Globe2 size={13} />
+                    <Globe2 size={14} />
                   ) : (
-                    <Smartphone size={13} />
+                    <Smartphone size={14} />
                   )}
                   {mode === "browser"
                     ? "在系统浏览器中完成 Microsoft 登录"
                     : "在另一台设备或浏览器中完成登录"}
                 </span>
                 <span
-                  className={`rounded-full border px-2.5 py-1 font-display text-[8px] font-bold ${
-                    remainingSeconds > 0
-                      ? "border-white/9 bg-black/18 text-white/48"
-                      : "border-[#ff9b8c]/18 bg-[#ff7d6c]/8 text-[#ffb8ae]"
+                  className={`badge ${
+                    remainingSeconds > 0 ? "" : "badge-danger"
                   }`}
                 >
                   {remainingSeconds > 0
@@ -580,21 +569,22 @@ export function MicrosoftLoginDialog({
               </div>
 
               {mode === "browser" ? (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-white/10 bg-[#04100c]/58 px-4 py-4">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-4 rounded-[var(--radius-medium)] border border-border bg-sunken px-4 py-4">
                   <div className="flex min-w-0 items-center gap-3.5">
-                    <span className="relative grid size-12 shrink-0 place-items-center rounded-[15px] border border-[#c8ff96]/14 bg-[#a8f57a]/8 text-[#d0ffa0]">
-                      <Globe2 size={21} strokeWidth={1.7} />
-                      <span className="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full border-2 border-[#081410] bg-[#b8ff80]" />
+                    <span className="relative grid size-11 shrink-0 place-items-center rounded-[var(--radius-medium)] border border-border bg-surface text-secondary">
+                      <Globe2 size={20} strokeWidth={1.8} />
+                      {browserOpened && (
+                        <span className="status-dot status-dot-success absolute -right-0.5 -bottom-0.5 border-2 border-sunken" />
+                      )}
                     </span>
                     <div className="min-w-0">
-                      <strong className="block text-[12px] font-semibold text-white/88">
+                      <strong className="block text-[14px] font-semibold text-primary">
                         {browserOpened
                           ? "已在浏览器中打开 Microsoft 登录页面"
                           : "等待打开 Microsoft 登录页面"}
                       </strong>
-                      <span className="mt-1 block text-[9px] leading-4 text-white/38">
-                        请选择 Microsoft 账号并批准登录。授权完成后会自动返回
-                        LUMEN 并更新正版档案。
+                      <span className="meta mt-1 block">
+                        选择 Microsoft 账号并批准登录，完成后会自动更新正版档案。
                       </span>
                     </div>
                   </div>
@@ -602,7 +592,7 @@ export function MicrosoftLoginDialog({
                     type="button"
                     onClick={() => void handleOpenBrowser()}
                     disabled={openingBrowser}
-                    className="flex h-10 shrink-0 items-center gap-2 rounded-[13px] bg-[#b8ff80] px-4 text-[10px] font-bold text-[#0a1b13] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-wait disabled:opacity-60"
+                    className="button button-primary shrink-0"
                   >
                     {openingBrowser ? (
                       <LoaderCircle size={14} className="animate-spin" />
@@ -618,22 +608,20 @@ export function MicrosoftLoginDialog({
                 </div>
               ) : (
                 <>
-                  <div className="mt-3 flex items-center justify-between gap-3 rounded-[16px] border border-white/10 bg-[#04100c]/58 px-4 py-3.5">
+                  <div className="mt-3 flex items-center justify-between gap-3 rounded-[var(--radius-medium)] border border-border bg-sunken px-4 py-3.5">
                     <div>
-                      <span className="block text-[8px] font-bold tracking-[0.13em] text-white/28">
-                        ONE-TIME CODE
+                      <span className="meta block">
+                        一次性代码
                       </span>
-                      <strong className="mt-1 block font-display text-[31px] leading-none font-bold tracking-[0.13em] text-white">
+                      <strong className="font-code mt-1 block text-[30px] leading-none font-semibold tracking-[0.12em] text-primary">
                         {deviceSession?.userCode}
                       </strong>
                     </div>
                     <button
                       type="button"
                       onClick={() => void handleCopyCode()}
-                      className={`flex h-10 shrink-0 items-center gap-2 rounded-[13px] border px-3.5 text-[10px] font-semibold transition ${
-                        copied
-                          ? "border-[#c8ff96]/24 bg-[#a8f57a]/12 text-[#d4ffa7]"
-                          : "border-white/10 bg-white/[0.045] text-white/62 hover:bg-white/[0.085] hover:text-white"
+                      className={`button shrink-0 ${
+                        copied ? "button-primary" : ""
                       }`}
                     >
                       {copied ? (
@@ -647,10 +635,10 @@ export function MicrosoftLoginDialog({
 
                   <div className="mt-3 flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <span className="block text-[8px] font-bold tracking-[0.12em] text-white/28">
-                        OFFICIAL VERIFICATION PAGE
+                      <span className="meta block">
+                        验证页面
                       </span>
-                      <span className="mt-1 block truncate font-mono text-[10px] text-[#d6ffb0]">
+                      <span className="font-code mt-1 block break-all text-[13px] text-primary">
                         {deviceSession?.verificationUri}
                       </span>
                     </div>
@@ -658,7 +646,7 @@ export function MicrosoftLoginDialog({
                       type="button"
                       onClick={() => void handleOpenBrowser()}
                       disabled={openingBrowser}
-                      className="flex h-10 shrink-0 items-center gap-2 rounded-[13px] bg-[#b8ff80] px-4 text-[10px] font-bold text-[#0a1b13] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-wait disabled:opacity-60"
+                      className="button button-primary shrink-0"
                     >
                       {openingBrowser ? (
                         <LoaderCircle size={14} className="animate-spin" />
@@ -668,9 +656,8 @@ export function MicrosoftLoginDialog({
                       {openingBrowser ? "正在打开…" : "打开 Microsoft 登录页"}
                     </button>
                   </div>
-                  <p className="mt-2.5 text-[9px] leading-4 text-white/38">
-                    1. 确认页面中的一次性代码一致；2. 选择 Microsoft 账号并批准登录。
-                    完成后此窗口会自动继续。
+                  <p className="meta mt-3">
+                    1. 确认页面中的一次性代码一致；2. 选择 Microsoft 账号并批准登录。完成后此窗口会自动继续。
                   </p>
                 </>
               )}
@@ -679,14 +666,14 @@ export function MicrosoftLoginDialog({
             {browserOpenFailure && (
               <div
                 role="alert"
-                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[15px] border border-[#ffcd86]/18 bg-[#ffbd75]/[0.06] px-3.5 py-3 text-[9px] leading-4 text-[#ffd9a8]"
+                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-medium)] border border-warning bg-sunken px-3.5 py-3 text-xs leading-5 text-warning"
               >
                 <span className="flex min-w-0 flex-1 items-start gap-2">
                   <AlertTriangle size={13} className="mt-0.5 shrink-0" />
                   <span className="min-w-0 break-words">
                     {browserOpenFailure}
                     {loginUrl && (
-                      <code className="mt-1 block truncate font-mono text-[8px] text-white/38">
+                      <code className="font-code mt-1 block break-all text-xs text-secondary">
                         {loginUrl}
                       </code>
                     )}
@@ -697,7 +684,7 @@ export function MicrosoftLoginDialog({
                     <button
                       type="button"
                       onClick={() => void handleCopyLoginUrl()}
-                      className="flex h-8 shrink-0 items-center gap-1.5 rounded-[10px] border border-white/10 bg-black/18 px-2.5 text-[8px] font-semibold text-white/58 transition hover:bg-black/30 hover:text-white"
+                      className="button min-h-8 shrink-0 px-3 text-xs"
                     >
                       {copiedUrl ? (
                         <ClipboardCheck size={11} />
@@ -711,7 +698,7 @@ export function MicrosoftLoginDialog({
                     type="button"
                     onClick={() => void handleOpenBrowser()}
                     disabled={openingBrowser}
-                    className="flex h-8 shrink-0 items-center gap-1.5 rounded-[10px] border border-[#ffcd86]/18 bg-black/18 px-2.5 text-[8px] font-semibold text-[#ffe0b7] transition hover:bg-black/30 disabled:opacity-45"
+                    className="button min-h-8 shrink-0 px-3 text-xs"
                   >
                     {openingBrowser ? (
                       <LoaderCircle size={11} className="animate-spin" />
@@ -724,7 +711,7 @@ export function MicrosoftLoginDialog({
               </div>
             )}
 
-            <div className="mt-4 grid gap-1.5">
+            <ol className="mt-4 divide-y divide-border overflow-hidden rounded-[var(--radius-medium)] border border-border">
               {visibleAuthSteps.map((step, stepIndex) => {
                 const done =
                   completed ||
@@ -734,23 +721,19 @@ export function MicrosoftLoginDialog({
                   activeStepIndex === stepIndex &&
                   !["failed", "cancelled"].includes(activeStage);
                 return (
-                  <div
+                  <li
                     key={step.label}
-                    className={`flex items-center gap-3 rounded-[14px] border px-3.5 py-2.5 transition duration-300 ${
-                      active
-                        ? "border-white/11 bg-white/[0.055]"
-                        : done
-                          ? "border-transparent bg-transparent"
-                          : "border-transparent bg-transparent opacity-35"
+                    className={`flex items-center gap-3 px-3.5 py-2.5 ${
+                      active ? "bg-sunken" : done ? "" : "text-tertiary"
                     }`}
                   >
                     <span
-                      className={`grid size-7 shrink-0 place-items-center rounded-[10px] ${
+                      className={`grid size-7 shrink-0 place-items-center rounded-[var(--radius-small)] ${
                         done
-                          ? "bg-[#b7ff7f]/13 text-[#ceff9d]"
+                          ? "border border-border bg-surface text-success"
                           : active
-                            ? "bg-white/[0.07] text-white/82"
-                            : "bg-white/[0.035] text-white/34"
+                            ? "border border-border bg-surface text-primary"
+                            : "border border-border text-tertiary"
                       }`}
                     >
                       {done ? (
@@ -761,34 +744,38 @@ export function MicrosoftLoginDialog({
                         <span className="size-1.5 rounded-full bg-current" />
                       )}
                     </span>
-                    <span className="min-w-0 flex-1 text-[10px] font-medium text-white/74">
+                    <span
+                      className={`min-w-0 flex-1 text-[13px] font-medium ${
+                        done || active ? "text-primary" : "text-tertiary"
+                      }`}
+                    >
                       {step.label}
                     </span>
-                    <span className="text-[8px] font-semibold tracking-[0.08em] text-white/32">
+                    <span className="text-xs text-secondary">
                       {done ? "完成" : active ? "进行中" : "等待"}
                     </span>
-                  </div>
+                  </li>
                 );
               })}
-            </div>
+            </ol>
 
             {progress?.message && (
               <div
                 aria-live="polite"
-                className="mt-2.5 flex items-center gap-2 rounded-[13px] border border-white/[0.065] bg-black/16 px-3.5 py-2.5 text-[9px] text-white/42"
+                className="mt-3 flex items-center gap-2 rounded-[var(--radius-small)] border border-border bg-sunken px-3.5 py-2.5 text-xs text-secondary"
               >
                 {completing ? (
                   <LoaderCircle size={12} className="shrink-0 animate-spin" />
                 ) : (
-                  <CheckCircle2 size={12} className="shrink-0 text-[#c9ff99]" />
+                  <CheckCircle2 size={12} className="shrink-0 text-success" />
                 )}
                 <span className="min-w-0 flex-1 truncate">{progress.message}</span>
               </div>
             )}
 
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-4">
-              <span className="flex max-w-[350px] items-start gap-2 text-[8px] leading-4 text-white/28">
-                <ShieldCheck size={13} className="mt-0.5 shrink-0 text-[#c9ff99]" />
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+              <span className="flex max-w-[350px] items-start gap-2 text-xs leading-5 text-secondary">
+                <ShieldCheck size={14} className="mt-0.5 shrink-0" />
                 Microsoft 永远不会要求你在此窗口输入密码。Refresh Token
                 将在登录成功后写入 Windows 凭据管理器，不写入日志或配置文件。
               </span>
@@ -809,7 +796,7 @@ export function MicrosoftLoginDialog({
                 <button
                   type="button"
                   onClick={closeDialog}
-                  className="h-10 rounded-[13px] border border-white/10 bg-white/[0.035] px-4 text-[10px] font-semibold text-white/58 transition hover:bg-white/[0.075] hover:text-white"
+                  className="button"
                 >
                   取消登录
                 </button>

@@ -38,7 +38,7 @@ export function AccountAvatar({ account, className = "size-9" }: AccountAvatarPr
 
   return (
     <span
-      className={`relative grid shrink-0 place-items-center overflow-hidden rounded-[13px] bg-gradient-to-br from-[#d9ff8c] via-[#90e893] to-[#3aa988] text-[12px] font-extrabold text-[#0a1b14] shadow-[inset_0_0_0_1px_rgba(255,255,255,.25)] ${className}`}
+      className={`relative grid shrink-0 place-items-center overflow-hidden rounded-[var(--radius-small)] border border-border bg-sunken text-[12px] font-semibold text-primary ${className}`}
       aria-label={account ? `${account.name} 的头像` : "未登录账号"}
     >
       {skinStyle ? (

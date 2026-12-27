@@ -1,17 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, LoaderCircle, RefreshCw } from "lucide-react";
 import { activeAccountOf } from "./accountPresentation";
-import { BackgroundStage } from "./components/BackgroundStage";
 import { DownloadsView } from "./components/DownloadsView";
-import { HomeView } from "./components/HomeView";
 import {
   DeleteInstanceDialog,
   InstanceFormDialog,
 } from "./components/InstanceDialogs";
 import { InstancesView } from "./components/InstancesView";
-import { LaunchDock } from "./components/LaunchDock";
 import { LaunchOverlay } from "./components/LaunchOverlay";
-import { LogoMark } from "./components/Logo";
 import { ModpacksView } from "./components/ModpacksView";
 import { ModsView } from "./components/ModsView";
 import { SettingsView } from "./components/SettingsView";
@@ -42,6 +38,15 @@ import {
   selectInstance,
   updateInstance,
 } from "./lib/instanceApi";
+import {
+  applyThemeMode,
+  persistAnimationsEnabled,
+  persistThemeMode,
+  readAnimationsEnabled,
+  readThemeMode,
+  systemPrefersReducedMotion,
+  type ThemeMode,
+} from "./lib/theme";
 import type {
   AccountState,
   GameLaunchSnapshot,
@@ -59,6 +64,18 @@ const emptyLauncherState: LauncherState = {
 };
 
 const MAX_RENDERED_GAME_LOGS = 1000;
+const gameStatusOrder: Record<GameLaunchSnapshot["status"], number> = {
+  validating: 0,
+  preparing_java: 1,
+  preparing: 2,
+  starting: 3,
+  running: 4,
+  stopping: 5,
+  normal_exit: 6,
+  abnormal_exit: 6,
+  stopped: 6,
+  failed: 6,
+};
 
 function mergeGameLogs(
   current: GameLogEntry[],
@@ -106,21 +123,8 @@ function gameTerminalToast(snapshot: GameLaunchSnapshot) {
   };
 }
 
-function readStoredBoolean(key: string, fallback: boolean) {
-  try {
-    const value = window.localStorage.getItem(key);
-    return value === null ? fallback : value === "true";
-  } catch {
-    return fallback;
-  }
-}
-
 export default function App() {
-  const prefersReducedMotion =
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  const [activeView, setActiveView] = useState<ViewId>("home");
+  const [activeView, setActiveView] = useState<ViewId>("instances");
   const [launcherState, setLauncherState] =
     useState<LauncherState>(emptyLauncherState);
   const [loading, setLoading] = useState(true);
@@ -131,22 +135,26 @@ export default function App() {
     useState<GameLaunchSnapshot | null>(null);
   const [gameLogs, setGameLogs] = useState<GameLogEntry[]>([]);
   const [gameOverlayOpen, setGameOverlayOpen] = useState(false);
-  const [launchRequestPending, setLaunchRequestPending] = useState(false);
+  const [pendingLaunchInstanceId, setPendingLaunchInstanceId] = useState<
+    string | null
+  >(null);
   const [stopPending, setStopPending] = useState(false);
   const [gameEventsReady, setGameEventsReady] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [editingInstance, setEditingInstance] = useState<Instance | null>(null);
   const [deletingInstance, setDeletingInstance] = useState<Instance | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
-  const [motionEnabled, setMotionEnabled] = useState(() =>
-    readStoredBoolean("lumen.motion-enabled", !prefersReducedMotion),
-  );
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readThemeMode());
   const [animationsEnabled, setAnimationsEnabled] = useState(() =>
-    readStoredBoolean("lumen.animations-enabled", !prefersReducedMotion),
+    readAnimationsEnabled(),
+  );
+  const [systemReducedMotion, setSystemReducedMotion] = useState(() =>
+    systemPrefersReducedMotion(),
   );
   const toastTimer = useRef<number | null>(null);
   const gameSnapshotRef = useRef<GameLaunchSnapshot | null>(null);
   const gameOverlayOpenRef = useRef(false);
+  const launchPendingRef = useRef(false);
   const lastTerminalToastRef = useRef<string | null>(null);
   const notifyRef = useRef<(message: string, detail?: string) => void>(() => {});
 
@@ -167,22 +175,65 @@ export default function App() {
       ? gameSnapshot.instanceId
       : null;
 
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const syncTheme = () => {
+      applyThemeMode(themeMode, media.matches);
+    };
+    syncTheme();
+    media.addEventListener("change", syncTheme);
+    return () => media.removeEventListener("change", syncTheme);
+  }, [themeMode]);
+
+  useEffect(() => {
+    persistThemeMode(themeMode);
+  }, [themeMode]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const syncMotion = () => setSystemReducedMotion(media.matches);
+    syncMotion();
+    media.addEventListener("change", syncMotion);
+    return () => media.removeEventListener("change", syncMotion);
+  }, []);
+
+  useEffect(() => {
+    persistAnimationsEnabled(animationsEnabled);
+  }, [animationsEnabled]);
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    void import("@tauri-apps/api/core").then(({ invoke }) =>
+      invoke("show_main_window"),
+    );
+  }, []);
+
   function commitGameSnapshot(next: GameLaunchSnapshot | null) {
+    if (!next) {
+      gameSnapshotRef.current = null;
+      setGameSnapshot(null);
+      return true;
+    }
+    const current = gameSnapshotRef.current;
+    if (current) {
+      if (next.updatedAt < current.updatedAt) return false;
+      if (
+        next.jobId === current.jobId &&
+        next.updatedAt === current.updatedAt &&
+        gameStatusOrder[next.status] < gameStatusOrder[current.status]
+      ) {
+        return false;
+      }
+    }
     gameSnapshotRef.current = next;
     setGameSnapshot(next);
+    return true;
   }
 
   function showGameOverlay(open: boolean) {
     gameOverlayOpenRef.current = open;
     setGameOverlayOpen(open);
   }
-
-  const backdropArt = useMemo(() => {
-    if (activeView === "downloads") return "/art/frostspine.jpg";
-    if (activeView === "modpacks") return "/art/emberlands.jpg";
-    if (activeView === "settings") return "/art/emberlands.jpg";
-    return selectedInstance?.art ?? "/art/twilight-vale.jpg";
-  }, [activeView, selectedInstance?.art]);
 
   async function loadState() {
     setLoading(true);
@@ -265,7 +316,7 @@ export default function App() {
 
     function handleProgress(snapshot: GameLaunchSnapshot) {
       if (disposed) return;
-      commitGameSnapshot(snapshot);
+      if (!commitGameSnapshot(snapshot)) return;
       if (isGameActiveStatus(snapshot.status)) {
         lastTerminalToastRef.current = null;
         return;
@@ -300,7 +351,6 @@ export default function App() {
         }
         unlistenProgress = stopProgress;
         unlistenLogs = stopLogs;
-        setGameEventsReady(true);
 
         const [storedSnapshot, storedLogs] = await Promise.all([
           getGameState(),
@@ -309,11 +359,13 @@ export default function App() {
         if (disposed) return;
         if (storedSnapshot) {
           commitGameSnapshot(storedSnapshot);
-          if (isGameActiveStatus(storedSnapshot.status)) {
-            showGameOverlay(true);
-          }
+        }
+        const restored = gameSnapshotRef.current;
+        if (restored && isGameActiveStatus(restored.status)) {
+          showGameOverlay(true);
         }
         setGameLogs((current) => mergeGameLogs(current, storedLogs));
+        setGameEventsReady(true);
       } catch (error) {
         if (disposed) return;
         setGameEventsReady(true);
@@ -331,18 +383,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem("lumen.motion-enabled", String(motionEnabled));
-      window.localStorage.setItem(
-        "lumen.animations-enabled",
-        String(animationsEnabled),
-      );
-    } catch {
-      // Preferences still apply for the current session without local storage.
-    }
-  }, [animationsEnabled, motionEnabled]);
-
-  useEffect(() => {
     return () => {
       if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     };
@@ -357,12 +397,11 @@ export default function App() {
       if (target?.matches("input, textarea, [contenteditable='true']")) return;
 
       const shortcuts: Record<string, ViewId> = {
-        "1": "home",
-        "2": "instances",
-        "3": "downloads",
-        "4": "settings",
-        "5": "mods",
-        "6": "modpacks",
+        "1": "instances",
+        "2": "downloads",
+        "3": "settings",
+        "4": "mods",
+        "5": "modpacks",
         ",": "settings",
       };
       const destination = shortcuts[event.key];
@@ -474,18 +513,30 @@ export default function App() {
     }
   }
 
-  async function startGame(instance: Instance) {
-    if (launchRequestPending) {
+  function beginLaunch(instanceId: string) {
+    const current = gameSnapshotRef.current;
+    if (
+      launchPendingRef.current ||
+      (current && isGameActiveStatus(current.status))
+    ) {
       showGameOverlay(true);
-      return;
+      return false;
     }
+    launchPendingRef.current = true;
+    setPendingLaunchInstanceId(instanceId);
+    return true;
+  }
+
+  function finishLaunch() {
+    launchPendingRef.current = false;
+    setPendingLaunchInstanceId(null);
+  }
+
+  async function runGameLaunch(instance: Instance) {
     const current = gameSnapshotRef.current;
     if (current && isGameActiveStatus(current.status)) {
+      finishLaunch();
       showGameOverlay(true);
-      return;
-    }
-    if (!gameEventsReady) {
-      notify("启动界面仍在初始化", "请稍候再试");
       return;
     }
 
@@ -510,7 +561,6 @@ export default function App() {
     setStopPending(false);
     commitGameSnapshot(pendingSnapshot);
     showGameOverlay(true);
-    setLaunchRequestPending(true);
 
     try {
       const nextSnapshot = await launchInstanceGame(instance.id);
@@ -518,7 +568,7 @@ export default function App() {
     } catch (error) {
       const message = getErrorMessage(error);
       const latest = gameSnapshotRef.current;
-      if (!latest || !isGameTerminalStatus(latest.status)) {
+      if (!latest || latest.jobId === requestId) {
         const failedSnapshot: GameLaunchSnapshot = {
           ...(latest ?? pendingSnapshot),
           jobId: latest?.jobId ?? requestId,
@@ -533,24 +583,36 @@ export default function App() {
         }
       }
     } finally {
-      setLaunchRequestPending(false);
+      finishLaunch();
     }
   }
 
-  async function handleDockLaunch() {
-    const current = gameSnapshotRef.current;
-    if (
-      launchRequestPending ||
-      (current && isGameActiveStatus(current.status))
-    ) {
-      showGameOverlay(true);
+  async function startGame(instance: Instance) {
+    if (!gameEventsReady) {
+      notify("启动界面仍在初始化", "请稍候再试");
       return;
     }
-    if (!selectedInstance) {
-      notify("没有可启动的实例", "请先创建并选择一个本地实例");
+    if (!beginLaunch(instance.id)) return;
+    await runGameLaunch(instance);
+  }
+
+  async function handleInstanceLaunch(instance: Instance) {
+    if (!gameEventsReady) {
+      notify("启动界面仍在初始化", "请稍候再试");
       return;
     }
-    await startGame(selectedInstance);
+    if (!beginLaunch(instance.id)) return;
+    if (instance.id !== selectedInstance?.id) {
+      try {
+        const nextState = await selectInstance(instance.id);
+        setLauncherState(nextState);
+      } catch (error) {
+        finishLaunch();
+        notify("切换实例失败", getErrorMessage(error));
+        return;
+      }
+    }
+    await runGameLaunch(instance);
   }
 
   async function handleRetryGame() {
@@ -591,17 +653,11 @@ export default function App() {
 
   return (
     <div
-      className={`app-shell relative h-screen w-screen overflow-hidden bg-[#040a08] text-white ${
-        animationsEnabled ? "" : "motion-reduce-ui"
+      className={`app-shell relative h-screen w-screen overflow-hidden ${
+        animationsEnabled && !systemReducedMotion ? "" : "motion-reduce-ui"
       }`}
       data-view={activeView}
     >
-      <BackgroundStage
-        art={backdropArt}
-        isHome={activeView === "home"}
-        motionEnabled={motionEnabled}
-      />
-
       <TitleBar
         onNotify={notify}
         account={activeAccount}
@@ -609,65 +665,55 @@ export default function App() {
         onAccountClick={() => navigate("settings")}
       />
 
-      <div className="relative z-20 flex h-[calc(100vh-48px)] min-h-0">
+      <div className="relative flex h-[calc(100vh-40px)] min-h-0">
         <Sidebar activeView={activeView} onNavigate={navigate} />
-        <main className="relative min-h-0 min-w-0 flex-1">
+        <main className="relative min-h-0 min-w-0 flex-1 bg-canvas">
           {loading ? (
-            <div className="relative z-20 grid h-full place-items-center px-8">
+            <div className="grid h-full place-items-center px-8">
               <div className="launch-dialog-enter flex flex-col items-center text-center">
-                <span className="relative grid size-[76px] place-items-center rounded-[25px] border border-white/12 bg-[#07100e]/68 shadow-[0_24px_55px_rgba(0,0,0,.34)] backdrop-blur-2xl">
-                  <LogoMark className="size-12" />
-                  <span className="absolute -inset-1.5 -z-10 rounded-[29px] border border-[#b5ff7f]/18" />
-                </span>
-                <div className="mt-5 flex items-center gap-2 text-[10px] font-bold tracking-[0.17em] text-[#c8fb98]/72">
-                  <LoaderCircle size={13} className="animate-spin" />
-                  RESTORING LOCAL INSTANCES
-                </div>
-                <strong className="mt-2 text-[19px] font-semibold tracking-[-0.02em] text-white">
-                  正在读取本地实例
+                <LoaderCircle
+                  size={24}
+                  className="animate-spin text-secondary"
+                  strokeWidth={1.7}
+                />
+                <strong className="mt-3 text-[16px] font-semibold text-primary">
+                  正在读取实例
                 </strong>
-                <span className="mt-1.5 text-[10px] text-white/38">
-                  正在恢复版本、内存与 Java 配置…
+                <span className="mt-1 text-[13px] text-secondary">
+                  正在恢复本地配置…
                 </span>
               </div>
             </div>
           ) : loadError ? (
-            <div className="relative z-20 grid h-full place-items-center px-8">
-              <div className="launch-dialog-enter w-full max-w-[440px] rounded-[26px] border border-white/11 bg-[#081410]/90 p-6 text-center shadow-[0_32px_100px_rgba(0,0,0,.5)] backdrop-blur-2xl">
-                <span className="mx-auto grid size-12 place-items-center rounded-[17px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 text-[#ffb2a7]">
+            <div className="grid h-full place-items-center px-8">
+              <div className="card-elevated launch-dialog-enter w-full max-w-[460px] p-6 text-center">
+                <span className="empty-state-icon mx-auto text-danger">
                   <AlertTriangle size={20} />
                 </span>
-                <h2 className="mt-4 text-[20px] font-semibold tracking-[-0.025em] text-white">
+                <h1 className="mt-4 text-[20px] font-semibold text-primary">
                   无法读取本地实例
-                </h2>
-                <p className="mt-2 text-[10px] leading-5 text-white/44">{loadError}</p>
+                </h1>
+                <p className="subtitle mt-2">{loadError}</p>
                 <button
                   type="button"
                   onClick={() => void loadState()}
-                  className="mx-auto mt-5 flex h-11 items-center gap-2 rounded-[15px] bg-[#b8ff80] px-5 text-[11px] font-bold text-[#0a1b13] transition hover:bg-[#c9ff98]"
+                  className="button button-primary button-large mt-5"
                 >
-                  <RefreshCw size={14} />
+                  <RefreshCw size={15} />
                   重新读取
                 </button>
               </div>
             </div>
           ) : (
             <div key={activeView} className="h-full min-h-0">
-              {activeView === "home" && (
-                <HomeView
-                  selectedInstance={selectedInstance}
-                  account={activeAccount}
-                  accountStatus={accountState?.sessionStatus}
-                  onExploreDownloads={() => navigate("downloads")}
-                  onOpenInstances={() => navigate("instances")}
-                  onOpenAccount={() => navigate("settings")}
-                />
-              )}
               {activeView === "instances" && (
                 <InstancesView
                   instances={instances}
                   selectedId={selectedInstance?.id ?? null}
+                  runningInstanceId={runningInstanceId}
+                  pendingLaunchInstanceId={pendingLaunchInstanceId}
                   onSelect={(instanceId) => void handleSelect(instanceId)}
+                  onLaunch={(instance) => void handleInstanceLaunch(instance)}
                   onCreate={() => setCreateDialogOpen(true)}
                   onEdit={setEditingInstance}
                   onDelete={setDeletingInstance}
@@ -700,12 +746,14 @@ export default function App() {
               )}
               {activeView === "settings" && (
                 <SettingsView
-                  motionEnabled={motionEnabled}
+                  themeMode={themeMode}
+                  onThemeModeChange={setThemeMode}
                   animationsEnabled={animationsEnabled}
-                  onMotionChange={setMotionEnabled}
                   onAnimationsChange={setAnimationsEnabled}
+                  systemReducedMotion={systemReducedMotion}
                   accountState={accountState}
                   accountLoading={accountLoading}
+                  instances={launcherState.instances}
                   onAccountStateChange={setAccountState}
                   onNotify={notify}
                 />
@@ -714,21 +762,6 @@ export default function App() {
           )}
         </main>
       </div>
-
-      {!loading && !loadError && (
-        <>
-          <div className="dock-scrim pointer-events-none absolute inset-x-0 bottom-0 z-[35] h-[138px]" />
-          <LaunchDock
-            instances={instances}
-            selected={selectedInstance}
-            onSelect={(instanceId) => void handleSelect(instanceId)}
-            onLaunch={() => void handleDockLaunch()}
-            onOpenInstances={() => navigate("instances")}
-            gameSnapshot={gameSnapshot}
-            launchRequestPending={launchRequestPending || !gameEventsReady}
-          />
-        </>
-      )}
 
       {gameOverlayOpen && gameInstance && (
         <LaunchOverlay

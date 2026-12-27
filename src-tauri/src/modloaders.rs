@@ -4,6 +4,7 @@ use crate::vanilla::download::{
     safe_relative_path, storage_segment, validate_version_id, write_atomic_json, DownloadControl,
     DownloadError, FileKind, FileTask, TaskOutcome,
 };
+use crate::vanilla::metadata::merge_library_arrays;
 use crate::vanilla::VanillaManager;
 use futures_util::{stream, StreamExt};
 use reqwest::{Client, Url};
@@ -554,6 +555,9 @@ impl FabricManager {
                 Err(DownloadError::Cancelled | DownloadError::Stopped) => {
                     return Err(format!("{} Loader 安装已取消", flavor.display_name))
                 }
+                Err(DownloadError::TimedOut(message)) => {
+                    return Err(format!("下载 {} 依赖超时：{message}", flavor.display_name))
+                }
                 Err(DownloadError::Failed(message)) => {
                     return Err(format!("下载 {} 依赖失败：{message}", flavor.display_name))
                 }
@@ -1027,38 +1031,18 @@ fn merge_loader_profile(
             base_object.insert("minecraftArguments".to_string(), Value::String(legacy));
         }
     }
-    let libraries = base_object
-        .get_mut("libraries")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "Vanilla 版本 JSON 缺少 libraries 数组".to_string())?;
-    let mut replacements = Vec::new();
-    for library in loader_libraries {
-        let name = library
+    for library in &loader_libraries {
+        library
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("{} library 缺少 name", flavor.display_name))?
-            .to_string();
-        if let Some(existing) = replacements
-            .iter_mut()
-            .find(|(existing, _)| existing == &name)
-        {
-            existing.1 = library;
-        } else {
-            replacements.push((name, library));
-        }
+            .ok_or_else(|| format!("{} library 缺少 name", flavor.display_name))?;
     }
-    for library in libraries.iter_mut() {
-        let Some(name) = library.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(position) = replacements
-            .iter()
-            .position(|(existing, _)| existing == name)
-        {
-            *library = replacements.remove(position).1;
-        }
-    }
-    libraries.extend(replacements.into_iter().map(|(_, value)| value));
+    let libraries = base_object
+        .get("libraries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Vanilla 版本 JSON 缺少 libraries 数组".to_string())?;
+    let merged_libraries = merge_library_arrays(libraries, &loader_libraries)?;
+    base_object.insert("libraries".to_string(), Value::Array(merged_libraries));
     base_object.insert(
         "mainClass".to_string(),
         Value::String(main_class.to_string()),
@@ -1136,6 +1120,7 @@ fn meta_url(base: &str, segments: &[&str]) -> Result<String, String> {
 fn format_download_error(context: &str, error: DownloadError) -> String {
     match error {
         DownloadError::Cancelled | DownloadError::Stopped => format!("{context} 已取消"),
+        DownloadError::TimedOut(message) => format!("{context} 超时：{message}"),
         DownloadError::Failed(message) => format!("{context} 失败：{message}"),
     }
 }

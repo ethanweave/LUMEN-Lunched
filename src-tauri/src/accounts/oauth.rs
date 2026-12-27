@@ -290,7 +290,8 @@ fn token_set_from_response(
         access_token: response.access_token().secret().to_string(),
         refresh_token: response
             .refresh_token()
-            .map(|token| token.secret().to_string()),
+            .map(|token| token.secret().to_string())
+            .filter(|token| !token.is_empty()),
         expires_in_seconds: response
             .expires_in()
             .map(|duration| duration.as_secs())
@@ -378,9 +379,9 @@ fn map_basic_error(code: &BasicErrorResponseType, context: &str) -> OAuthError {
             "temporarily_unavailable" | "server_error" => {
                 OAuthError::other("Microsoft 登录服务暂时不可用，请稍后重试")
             }
-            _ => OAuthError::other(format!("{context}（{extension}）")),
+            _ => OAuthError::other(format!("{context}，请稍后重试")),
         },
-        _ => OAuthError::other(format!("{context}（{}）", code.as_ref())),
+        _ => OAuthError::other(format!("{context}，请稍后重试")),
     }
 }
 
@@ -401,7 +402,7 @@ fn map_device_token_error(
                     "bad_verification_code" => {
                         OAuthError::other("Microsoft 登录代码无效，请重新开始登录")
                     }
-                    _ => OAuthError::other(format!("Microsoft 登录失败（{extension}）")),
+                    _ => OAuthError::other("Microsoft 登录失败，请稍后重试"),
                 }
             }
             DeviceCodeErrorResponseType::Basic(code) => map_basic_error(code, "Microsoft 登录失败"),
@@ -524,6 +525,74 @@ mod tests {
         assert!(!form.contains_key("client_secret"));
     }
 
+    #[tokio::test]
+    async fn refresh_exchange_uses_public_client_form_and_drops_empty_rotation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0_u8; 1024];
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let mut chunk = [0_u8; 1024];
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body = String::from_utf8_lossy(&request[header_end..header_end + content_length])
+                .to_string();
+            let response_body = r#"{"access_token":"refreshed-access","token_type":"Bearer","expires_in":3600,"refresh_token":""}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            body
+        });
+        let transport = OAuth2Transport {
+            http: reqwest::Client::new(),
+            authorize_url: AUTHORIZE_URL.to_string(),
+            device_code_url: DEVICE_CODE_URL.to_string(),
+            token_url,
+        };
+        let token = transport
+            .refresh_token("11111111-2222-4333-8444-555555555555", "refresh-fixture")
+            .await
+            .unwrap();
+        assert_eq!(token.access_token, "refreshed-access");
+        assert_eq!(token.refresh_token, None);
+        assert_eq!(token.expires_in_seconds, 3600);
+
+        let body = server.await.unwrap();
+        let form = oauth2::url::form_urlencoded::parse(body.as_bytes())
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(form["grant_type"], "refresh_token");
+        assert_eq!(form["refresh_token"], "refresh-fixture");
+        assert_eq!(form["client_id"], "11111111-2222-4333-8444-555555555555");
+        assert_eq!(form["scope"], "XboxLive.signin offline_access");
+        assert!(!form.contains_key("client_secret"));
+    }
+
     #[test]
     fn maps_device_and_refresh_errors_without_leaking_server_descriptions() {
         let expired: DevicePollError =
@@ -570,5 +639,27 @@ mod tests {
         let error = map_authorization_code_error(invalid_code);
         assert!(error.message.contains("授权码"));
         assert!(!error.message.contains("凭据已过期"));
+
+        let unknown_extension: BasicError =
+            RequestTokenError::ServerResponse(BasicErrorResponse::new(
+                BasicErrorResponseType::Extension(
+                    "secret-extension-token-should-not-leak".to_string(),
+                ),
+                None,
+                None,
+            ));
+        let error = map_refresh_error(unknown_extension);
+        assert!(!error.message.contains("secret-extension-token"));
+
+        let unknown_device_extension: DevicePollError =
+            RequestTokenError::ServerResponse(DeviceCodeErrorResponse::new(
+                DeviceCodeErrorResponseType::Basic(BasicErrorResponseType::Extension(
+                    "secret-device-extension-should-not-leak".to_string(),
+                )),
+                None,
+                None,
+            ));
+        let error = map_device_token_error(unknown_device_extension);
+        assert!(!error.message.contains("secret-device-extension"));
     }
 }

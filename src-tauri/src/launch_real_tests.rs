@@ -199,6 +199,27 @@ async fn probe_instance(
         "Minecraft {expected_version} 应保持运行，而不是启动后立即崩溃"
     );
 
+    let hold_seconds = std::env::var("LUMEN_TEST_HOLD_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(180);
+    if hold_seconds > 0 {
+        println!(
+            "REAL LAUNCH HOLD: Minecraft {expected_version}, pid={:?}, seconds={hold_seconds}",
+            snapshot.pid
+        );
+        let hold_deadline = Instant::now() + Duration::from_secs(hold_seconds);
+        while Instant::now() < hold_deadline {
+            let current = game.snapshot().expect("game snapshot");
+            assert_eq!(
+                current.status, "running",
+                "Minecraft {expected_version} 在人工验收保持期间提前退出"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     assert!(game.stop().expect("stop request"));
     let stop_deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -778,4 +799,194 @@ async fn quilt_searches_real_modrinth_fabric_compatible_mods() {
         versions.len(),
         project.follows
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "从 Mojang 官方清单下载 Java 21 Runtime；由主线程显式运行"]
+async fn installs_real_mojang_java_runtime_and_restores_it() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let root = std::env::temp_dir().join(format!(
+        "lumen-real-java-runtime-21-{}-{nonce}",
+        std::process::id()
+    ));
+    let manager = JavaManager::new(root.clone());
+    let initial = manager
+        .start_install(None, 21)
+        .expect("start real Java Runtime install");
+    let mut final_job = None;
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while Instant::now() < deadline {
+        if let Some(job) = manager.current_install_job() {
+            if matches!(job.stage.as_str(), "completed" | "failed" | "cancelled") {
+                final_job = Some(job);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let final_job = final_job.expect("real Java Runtime install timed out");
+    assert_eq!(
+        final_job.stage, "completed",
+        "real Java Runtime install failed: {:?}",
+        final_job.error
+    );
+    assert_eq!(final_job.job_id, initial.job_id);
+    assert_eq!(final_job.downloaded_bytes, final_job.total_bytes);
+    assert!(final_job.total_bytes > 10 * 1024 * 1024);
+
+    let installed = manager
+        .list_runtimes()
+        .expect("list real runtimes")
+        .into_iter()
+        .find(|runtime| {
+            runtime.managed
+                && runtime.provider == "mojang"
+                && runtime.component == "java-runtime-delta"
+                && runtime.major_version == 21
+                && runtime.available
+        })
+        .expect("installed Mojang Java 21 runtime should be available");
+    assert_eq!(installed.source, "managed");
+    assert!(installed.executable.is_file());
+    assert!(installed.error.is_none());
+    let metadata = std::fs::read_to_string(
+        installed
+            .executable
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("lumen-runtime.json"),
+    )
+    .expect("runtime metadata");
+    let metadata: serde_json::Value = serde_json::from_str(&metadata).expect("metadata JSON");
+    assert_eq!(metadata["provider"], "mojang");
+    assert_eq!(metadata["component"], "java-runtime-delta");
+    assert_eq!(metadata["majorVersion"], 21);
+    assert_eq!(metadata["manifestSha1"].as_str().map(str::len), Some(40));
+
+    let restarted = JavaManager::new(root.clone());
+    let restored = restarted
+        .list_runtimes()
+        .expect("restored runtime list")
+        .into_iter()
+        .find(|runtime| runtime.executable == installed.executable)
+        .expect("installed runtime should remain after restart");
+    assert!(restored.available);
+    assert_eq!(restored.provider, "mojang");
+    assert_eq!(restored.major_version, 21);
+    assert_eq!(
+        final_job.stage, "completed",
+        "completed job must not be reported as cancelled"
+    );
+
+    let target_root = installed
+        .executable
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap();
+    let metadata_modified = std::fs::metadata(target_root.join("lumen-runtime.json"))
+        .and_then(|metadata| metadata.modified())
+        .expect("metadata modified time");
+    let repeat = restarted
+        .start_install(None, 21)
+        .expect("repeat Java Runtime install");
+    let repeat_deadline = Instant::now() + Duration::from_secs(20);
+    let repeat_job = loop {
+        if let Some(job) = restarted.current_install_job() {
+            if job.job_id == repeat.job_id
+                && matches!(job.stage.as_str(), "completed" | "failed" | "cancelled")
+            {
+                break job;
+            }
+        }
+        assert!(Instant::now() < repeat_deadline, "repeat install timed out");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(repeat_job.stage, "completed", "{:?}", repeat_job.error);
+    assert_eq!(
+        repeat_job.total_bytes, 0,
+        "verified installed runtime should be reused without network downloads"
+    );
+    assert_eq!(
+        std::fs::metadata(target_root.join("lumen-runtime.json"))
+            .and_then(|metadata| metadata.modified())
+            .expect("reused metadata modified time"),
+        metadata_modified,
+        "reused runtime files must not be rewritten"
+    );
+
+    println!(
+        "REAL MOJANG JAVA RUNTIME OK: {} / {} bytes",
+        installed.executable.display(),
+        final_job.total_bytes
+    );
+    if std::env::var_os("LUMEN_TEST_KEEP_JAVA_RUNTIME").is_none() {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "真实取消 Mojang Java Runtime 下载并验证临时目录清理；由主线程显式运行"]
+async fn cancels_real_mojang_java_runtime_download_and_cleans_staging() {
+    let root = std::env::temp_dir().join(format!("lumen-real-java-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let manager = JavaManager::new(root.clone());
+    let initial = manager
+        .start_install(None, 8)
+        .expect("start cancellable Java Runtime install");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut requested = false;
+    let mut final_job = None;
+    while Instant::now() < deadline {
+        let Some(job) = manager.current_install_job() else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if matches!(job.stage.as_str(), "failed" | "cancelled" | "completed") {
+            final_job = Some(job);
+            break;
+        }
+        if !requested && job.stage == "downloading" && job.downloaded_bytes > 0 {
+            let next = manager
+                .cancel_install(None, &initial.job_id)
+                .expect("cancel real Java Runtime download");
+            assert_eq!(next.stage, "cancelling");
+            requested = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let final_job = final_job.expect("cancel verification timed out");
+    assert!(
+        requested,
+        "download never reached a cancellable progress state"
+    );
+    assert_eq!(
+        final_job.stage, "cancelled",
+        "unexpected final stage: {} ({:?})",
+        final_job.stage, final_job.error
+    );
+    let managed_root = root.join("shared").join("java");
+    let leftovers = std::fs::read_dir(&managed_root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".java-install-")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0, "cancelled install left staging directories");
+    assert!(!managed_root.join("mojang-jre-legacy-win-x64").exists());
+    println!(
+        "REAL JAVA RUNTIME CANCEL OK: downloaded={} bytes",
+        final_job.downloaded_bytes
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

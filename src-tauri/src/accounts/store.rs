@@ -72,9 +72,12 @@ pub fn load_accounts(data_root: &Path) -> Result<PersistedAccounts, String> {
             path.display()
         ));
     }
-    for account in &store.accounts {
+    for (index, account) in store.accounts.iter().enumerate() {
         if !is_valid_account_id(&account.id) || account.id != account.uuid {
-            return Err(format!("账号数据包含无效的 Minecraft UUID：{}", account.id));
+            return Err(format!(
+                "账号数据包含无效的 Minecraft UUID（第 {} 个账号）",
+                index + 1
+            ));
         }
     }
     if let Some(active) = store.active_account_id.as_deref() {

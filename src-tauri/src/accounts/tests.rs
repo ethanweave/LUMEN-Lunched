@@ -340,7 +340,10 @@ struct RequestLog {
 
 struct MockServiceState {
     xsts_error: Option<u64>,
+    xsts_error_without_code: bool,
     empty_entitlements: bool,
+    unknown_entitlements: bool,
+    minecraft_login_missing_expiry: bool,
     profile_404: bool,
     profile_id: String,
     profile_name: String,
@@ -365,7 +368,10 @@ impl MockMinecraftService {
         let address = listener.local_addr().expect("mock address");
         let state = Arc::new(Mutex::new(MockServiceState {
             xsts_error: None,
+            xsts_error_without_code: false,
             empty_entitlements: false,
+            unknown_entitlements: false,
+            minecraft_login_missing_expiry: false,
             profile_404: false,
             profile_id: profile_id.to_string(),
             profile_name: profile_name.to_string(),
@@ -409,8 +415,20 @@ impl MockMinecraftService {
         self.state.lock().unwrap().xsts_error = code;
     }
 
+    fn set_xsts_error_without_code(&self, missing: bool) {
+        self.state.lock().unwrap().xsts_error_without_code = missing;
+    }
+
     fn set_empty_entitlements(&self, empty: bool) {
         self.state.lock().unwrap().empty_entitlements = empty;
+    }
+
+    fn set_unknown_entitlements(&self, unknown: bool) {
+        self.state.lock().unwrap().unknown_entitlements = unknown;
+    }
+
+    fn set_minecraft_login_missing_expiry(&self, missing: bool) {
+        self.state.lock().unwrap().minecraft_login_missing_expiry = missing;
     }
 
     fn set_profile_404(&self, not_found: bool) {
@@ -507,7 +525,10 @@ fn handle_mock_connection(mut stream: TcpStream, state: &Arc<Mutex<MockServiceSt
     let profile_id = service.profile_id.clone();
     let profile_name = service.profile_name.clone();
     let xsts_error = service.xsts_error;
+    let xsts_error_without_code = service.xsts_error_without_code;
     let empty_entitlements = service.empty_entitlements;
+    let unknown_entitlements = service.unknown_entitlements;
+    let minecraft_login_missing_expiry = service.minecraft_login_missing_expiry;
     let profile_404 = service.profile_404;
     let xsts_user_hash = service.xsts_user_hash.clone();
     let invalid_app_registration = service.invalid_app_registration;
@@ -524,6 +545,9 @@ fn handle_mock_connection(mut stream: TcpStream, state: &Arc<Mutex<MockServiceSt
             401,
             json!({ "XErr": xsts_error.unwrap_or_default(), "Message": "mock xsts error" }),
         ),
+        "/xsts" if xsts_error_without_code => {
+            (401, json!({ "Message": "mock xsts error without XErr" }))
+        }
         "/xsts" => (
             200,
             json!({
@@ -538,11 +562,19 @@ fn handle_mock_connection(mut stream: TcpStream, state: &Arc<Mutex<MockServiceSt
                 "errorMessage": "server-error-message-should-not-leak"
             }),
         ),
+        "/mc/login" if minecraft_login_missing_expiry => (
+            200,
+            json!({ "access_token": "test-minecraft-access-token" }),
+        ),
         "/mc/login" => (
             200,
             json!({ "access_token": "test-minecraft-access-token", "expires_in": 86400 }),
         ),
         "/mc/entitlements" if empty_entitlements => (200, json!({ "items": [] })),
+        "/mc/entitlements" if unknown_entitlements => (
+            200,
+            json!({ "items": [{ "name": "unrelated_game_entitlement" }] }),
+        ),
         "/mc/entitlements" => (
             200,
             json!({ "items": [{ "name": "game_minecraft", "signature": "test-sig" }] }),
@@ -1077,6 +1109,41 @@ async fn mismatched_xbox_and_xsts_user_hash_blocks_minecraft_login() {
 }
 
 #[tokio::test]
+async fn xsts_error_without_code_falls_back_to_http_status() {
+    let harness = TestHarness::new(
+        "xsts-no-code",
+        ACCOUNT_A,
+        [PollMode::Immediate(TokenSpec::new(
+            MS_ACCESS_A,
+            Some(REFRESH_A_1),
+        ))],
+        [],
+    );
+    let manager = harness.manager();
+    harness.configure_client(&manager);
+    harness.server.set_xsts_error_without_code(true);
+
+    let flow = manager.start_device_login(None).await.unwrap();
+    let error = manager
+        .complete_device_login(&flow.flow_id, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("HTTP 401"));
+    assert!(!error.contains("XErr 0"));
+    assert_eq!(
+        harness
+            .server
+            .requests()
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/xbox", "/xsts"]
+    );
+    assert!(!harness.secret.contains(ACCOUNT_A));
+    assert!(!accounts_file(&harness.root.path).exists());
+}
+
+#[tokio::test]
 async fn invalid_app_registration_has_actionable_error_without_token_leak() {
     let harness = TestHarness::new(
         "invalid-app-registration",
@@ -1105,6 +1172,67 @@ async fn invalid_app_registration_has_actionable_error_without_token_leak() {
     assert_eq!(harness.server.requests().len(), 3);
     assert!(!harness.secret.contains(ACCOUNT_A));
     assert!(manager.account_state().unwrap().accounts.is_empty());
+}
+
+#[tokio::test]
+async fn minecraft_login_without_expiry_does_not_persist_credentials() {
+    let harness = TestHarness::new(
+        "missing-minecraft-expiry",
+        ACCOUNT_A,
+        [PollMode::Immediate(TokenSpec::new(
+            MS_ACCESS_A,
+            Some(REFRESH_A_1),
+        ))],
+        [],
+    );
+    let manager = harness.manager();
+    harness.configure_client(&manager);
+    harness.server.set_minecraft_login_missing_expiry(true);
+
+    let flow = manager.start_device_login(None).await.unwrap();
+    let error = manager
+        .complete_device_login(&flow.flow_id, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("缺少有效期"));
+    assert!(!error.contains(REFRESH_A_1));
+    assert!(!harness.secret.contains(ACCOUNT_A));
+    assert!(!accounts_file(&harness.root.path).exists());
+    assert_eq!(
+        harness
+            .server
+            .requests()
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/xbox", "/xsts", "/mc/login"]
+    );
+}
+
+#[tokio::test]
+async fn malformed_minecraft_profile_does_not_persist_credentials() {
+    let harness = TestHarness::new(
+        "malformed-profile",
+        ACCOUNT_A,
+        [PollMode::Immediate(TokenSpec::new(
+            MS_ACCESS_A,
+            Some(REFRESH_A_1),
+        ))],
+        [],
+    );
+    let manager = harness.manager();
+    harness.configure_client(&manager);
+    harness.server.set_profile("not-a-minecraft-uuid", "Player");
+
+    let flow = manager.start_device_login(None).await.unwrap();
+    let error = manager
+        .complete_device_login(&flow.flow_id, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("UUID 格式异常"));
+    assert!(!error.contains(REFRESH_A_1));
+    assert!(!harness.secret.contains(ACCOUNT_A));
+    assert!(!accounts_file(&harness.root.path).exists());
 }
 
 #[tokio::test]
@@ -1312,6 +1440,73 @@ async fn refresh_failures_set_expected_statuses_without_losing_account() {
 }
 
 #[tokio::test]
+async fn refresh_profile_mismatch_removes_credential_and_requires_reauth() {
+    let harness = TestHarness::new(
+        "refresh-profile-mismatch",
+        ACCOUNT_A,
+        [PollMode::Immediate(TokenSpec::new(
+            MS_ACCESS_A,
+            Some(REFRESH_A_1),
+        ))],
+        [Ok(TokenSpec::new(
+            "test-ms-refresh-mismatch",
+            Some(REFRESH_A_2),
+        ))],
+    );
+    let manager = harness.manager();
+    harness.configure_client(&manager);
+    let flow = manager.start_device_login(None).await.unwrap();
+    manager
+        .complete_device_login(&flow.flow_id, None)
+        .await
+        .unwrap();
+
+    harness.server.set_profile(ACCOUNT_B, "OtherPlayer");
+    let restarted = harness.manager();
+    let state = restarted.restore_session(true).await.unwrap();
+    assert_eq!(state.session_status, SessionStatus::NeedsReauth);
+    assert_eq!(state.active_account_id.as_deref(), Some(ACCOUNT_A));
+    assert_eq!(state.accounts.len(), 1);
+    assert!(state
+        .last_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("不一致"));
+    assert!(!harness.secret.contains(ACCOUNT_A));
+}
+
+#[tokio::test]
+async fn missing_saved_credential_marks_existing_account_needs_reauth() {
+    let harness = TestHarness::new(
+        "missing-saved-credential",
+        ACCOUNT_A,
+        [PollMode::Immediate(TokenSpec::new(
+            MS_ACCESS_A,
+            Some(REFRESH_A_1),
+        ))],
+        [],
+    );
+    let manager = harness.manager();
+    harness.configure_client(&manager);
+    let flow = manager.start_device_login(None).await.unwrap();
+    manager
+        .complete_device_login(&flow.flow_id, None)
+        .await
+        .unwrap();
+    harness.secret.delete(ACCOUNT_A).unwrap();
+
+    let restarted = harness.manager();
+    let state = restarted.restore_session(false).await.unwrap();
+    assert_eq!(state.session_status, SessionStatus::NeedsReauth);
+    assert_eq!(state.accounts.len(), 1);
+    assert!(state
+        .last_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("重新登录"));
+}
+
+#[tokio::test]
 async fn switches_accounts_preserves_active_on_failure_and_logs_out_securely() {
     let harness = TestHarness::new(
         "switch",
@@ -1444,6 +1639,40 @@ async fn xsts_entitlement_and_profile_failures_do_not_create_fake_accounts() {
 }
 
 #[tokio::test]
+async fn unknown_entitlements_do_not_prove_minecraft_ownership() {
+    let harness = TestHarness::new(
+        "unknown-entitlement",
+        ACCOUNT_A,
+        [PollMode::Immediate(TokenSpec::new(
+            MS_ACCESS_A,
+            Some(REFRESH_A_1),
+        ))],
+        [],
+    );
+    let manager = harness.manager();
+    harness.configure_client(&manager);
+    harness.server.set_unknown_entitlements(true);
+
+    let flow = manager.start_device_login(None).await.unwrap();
+    let error = manager
+        .complete_device_login(&flow.flow_id, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("未拥有 Minecraft: Java Edition"));
+    assert!(!harness.secret.contains(ACCOUNT_A));
+    assert!(!accounts_file(&harness.root.path).exists());
+    assert_eq!(
+        harness
+            .server
+            .requests()
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/xbox", "/xsts", "/mc/login", "/mc/entitlements"]
+    );
+}
+
+#[tokio::test]
 async fn missing_refresh_token_is_rejected_before_persisting_credentials() {
     let harness = TestHarness::new(
         "missing-refresh",
@@ -1544,12 +1773,13 @@ fn corrupt_account_store_is_reported_without_leaking_content() {
     fs::create_dir_all(root.path.join("accounts")).unwrap();
     fs::write(
         accounts_file(&root.path),
-        r#"{"schemaVersion":1,"activeAccountId":null,"accounts":[{"id":"../escape","uuid":"../escape","name":"Broken","skinUrl":null,"capeUrl":null,"addedAt":1,"lastAuthenticatedAt":1,"lastProfileAt":1}],"refreshToken":"should-not-echo"}"#,
+        r#"{"schemaVersion":1,"activeAccountId":null,"accounts":[{"id":"secret-token-value","uuid":"secret-token-value","name":"Broken","skinUrl":null,"capeUrl":null,"addedAt":1,"lastAuthenticatedAt":1,"lastProfileAt":1}],"refreshToken":"should-not-echo"}"#,
     )
     .unwrap();
     let error = load_accounts(&root.path).unwrap_err();
     assert!(error.contains("无效的 Minecraft UUID"));
     assert!(!error.contains("should-not-echo"));
+    assert!(!error.contains("secret-token-value"));
 }
 
 #[cfg(target_os = "windows")]

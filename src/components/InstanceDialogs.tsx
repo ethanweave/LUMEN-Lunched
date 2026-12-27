@@ -12,14 +12,22 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   useEffect,
   useState,
-  type CSSProperties,
   type FormEvent,
 } from "react";
-import { formatDateTime, formatMemory } from "../instancePresentation";
+import {
+  formatDateTime,
+  formatJava,
+  formatMemory,
+} from "../instancePresentation";
 import { getErrorMessage } from "../lib/instanceApi";
+import {
+  addLocalJavaRuntime,
+  getJavaRuntimes,
+} from "../lib/javaApi";
 import {
   listFabricLoaders,
   listForgeLoaders,
@@ -29,11 +37,9 @@ import type {
   FabricLoaderSummary,
   Instance,
   InstanceInput,
+  ManagedJava,
   ModLoader,
 } from "../types";
-
-const fieldClass =
-  "h-12 w-full rounded-[15px] border border-white/10 bg-black/24 px-3.5 text-[12px] font-medium text-white outline-none transition placeholder:text-white/24 focus:border-[#b8ff80]/42 focus:bg-black/34";
 
 const versionPresets = ["1.21.4", "1.21.1", "1.20.6", "1.20.4"];
 
@@ -59,6 +65,10 @@ export function InstanceFormDialog({
     instance ? Math.min(16, Math.max(2, Math.round(instance.memoryMb / 1024))) : 4,
   );
   const [javaPath, setJavaPath] = useState(instance?.javaPath ?? "");
+  const [javaRuntimes, setJavaRuntimes] = useState<ManagedJava[]>([]);
+  const [javaLoading, setJavaLoading] = useState(false);
+  const [javaError, setJavaError] = useState<string | null>(null);
+  const [javaNotice, setJavaNotice] = useState<string | null>(null);
   const [modLoader, setModLoader] = useState<ModLoader>(
     instance?.modLoader ?? "vanilla",
   );
@@ -72,6 +82,72 @@ export function InstanceFormDialog({
   );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    setJavaLoading(true);
+    void getJavaRuntimes()
+      .then((runtimes) => {
+        if (active) setJavaRuntimes(runtimes.filter((runtime) => runtime.available));
+      })
+      .catch((loadError) => {
+        if (active) setJavaError(getErrorMessage(loadError));
+      })
+      .finally(() => {
+        if (active) setJavaLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function browseForJava() {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    setJavaError(null);
+    setJavaNotice(null);
+    try {
+      const selected = await openDialog({
+        title: "选择 Java 可执行文件",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Java Runtime", extensions: ["exe"] }],
+      });
+      if (typeof selected !== "string") return;
+      setJavaLoading(true);
+      const runtime = await addLocalJavaRuntime(selected);
+      setJavaRuntimes((current) => {
+        const next = current.filter(
+          (candidate) => candidate.executable !== runtime.executable,
+        );
+        return [...next, runtime].sort(
+          (left, right) => right.majorVersion - left.majorVersion,
+        );
+      });
+      setJavaPath(runtime.executable);
+      setJavaNotice(
+        `已验证 Java ${runtime.majorVersion} · ${runtime.version} · ${runtime.architecture}`,
+      );
+    } catch (browseError) {
+      setJavaError(getErrorMessage(browseError));
+    } finally {
+      setJavaLoading(false);
+    }
+  }
+
+  function runtimeLabel(runtime: ManagedJava) {
+    const origin =
+      runtime.source === "system"
+        ? "系统"
+        : runtime.source === "local"
+          ? "本地"
+          : runtime.provider === "mojang"
+            ? "LUMEN · Mojang"
+            : runtime.provider === "adoptium"
+              ? "LUMEN · Temurin"
+              : "LUMEN";
+    return `Java ${runtime.majorVersion} · ${runtime.version} · ${origin}`;
+  }
 
   useEffect(() => {
     if (
@@ -189,8 +265,6 @@ export function InstanceFormDialog({
     if (!submitting) onClose();
   }
 
-  const memoryProgress = ((memoryGb - 2) / 14) * 100;
-  const bannerArt = instance?.art ?? "/art/twilight-vale.jpg";
   const preferredLoaders =
     modLoader === "quilt"
       ? loaderCatalog.slice(0, 40)
@@ -231,7 +305,8 @@ export function InstanceFormDialog({
 
   return (
     <div
-      className="launch-overlay fixed inset-0 z-[82] grid place-items-center px-5 py-5"
+      className="modal-backdrop launch-overlay"
+      style={{ zIndex: 82 }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="instance-dialog-title"
@@ -240,49 +315,39 @@ export function InstanceFormDialog({
         type="button"
         tabIndex={-1}
         aria-label="关闭实例配置窗口"
-        className="absolute inset-0 cursor-default bg-[#020807]/76 backdrop-blur-[12px]"
+        className="absolute inset-0 cursor-default"
         onClick={closeDialog}
       />
 
-      <div className="launch-dialog-enter view-scroll relative max-h-[calc(100vh-36px)] w-full max-w-[640px] overflow-y-auto rounded-[30px] border border-white/13 bg-[#081410]/95 shadow-[0_42px_140px_rgba(0,0,0,.72),inset_0_1px_0_rgba(255,255,255,.1)] backdrop-blur-[34px]">
-        <div className="relative h-[118px] overflow-hidden">
-          <img src={bannerArt} alt="" className="absolute inset-0 size-full object-cover" />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#06100d]/94 via-[#06100d]/68 to-[#06100d]/26" />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#081410] via-transparent to-black/28" />
-
+      <div
+        className="modal-panel launch-dialog-enter flex flex-col"
+        style={{ width: "min(100%, 640px)" }}
+      >
+        <div className="modal-header shrink-0 items-start">
+          <div>
+            <h2
+              id="instance-dialog-title"
+              className="text-[23px] leading-tight font-semibold text-primary"
+            >
+              {isEdit ? "编辑实例" : "新建实例"}
+            </h2>
+          </div>
           <button
             type="button"
             autoFocus={false}
             aria-label="关闭实例配置窗口"
             onClick={closeDialog}
-            className="absolute top-4 right-4 grid size-9 place-items-center rounded-full border border-white/12 bg-black/28 text-white/68 backdrop-blur-xl transition hover:bg-white/12 hover:text-white"
+            className="icon-button"
           >
             <X size={16} strokeWidth={1.8} />
           </button>
-
-          <div className="absolute inset-x-0 bottom-0 flex items-end gap-3.5 p-5 pb-4">
-            <span className="grid size-11 shrink-0 place-items-center rounded-[15px] border border-[#c7ff91]/18 bg-[#0a1a13]/72 text-[#d1ff9f] shadow-[0_12px_28px_rgba(0,0,0,.3)] backdrop-blur-xl">
-              {isEdit ? <MemoryStick size={19} /> : <Plus size={20} />}
-            </span>
-            <div>
-              <div className="flex items-center gap-2 text-[9px] font-bold tracking-[0.18em] text-[#c8fb98]/74">
-                <span className="size-1.5 rounded-full bg-[#b8ff7f] shadow-[0_0_9px_#b8ff7f]" />
-                {isEdit ? "INSTANCE / EDIT CONFIG" : "INSTANCE / CREATE LOCAL"}
-              </div>
-              <h2
-                id="instance-dialog-title"
-                className="mt-1.5 text-[23px] leading-tight font-semibold tracking-[-0.03em] text-white"
-              >
-                {isEdit ? "编辑实例配置" : "创建新的本地实例"}
-              </h2>
-            </div>
-          </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="px-6 pt-4 pb-6">
-          <div className="grid grid-cols-[1.08fr_0.92fr] gap-3.5">
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+          <div className="modal-body page-scroll min-h-0 flex-1">
+          <div className="grid grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)] gap-3.5">
             <label className="block">
-              <span className="mb-2 block text-[10px] font-semibold tracking-[0.06em] text-white/56">
+              <span className="field-label">
                 实例名称
               </span>
               <input
@@ -293,15 +358,15 @@ export function InstanceFormDialog({
                 maxLength={64}
                 placeholder="例如：新的生存世界"
                 autoComplete="off"
-                className={fieldClass}
+                className="input"
               />
-              <span className="mt-1.5 block text-[9px] text-white/30">
-                显示在实例列表、主页与底部启动栏
+              <span className="field-help">
+                最多 48 个字符，显示在实例列表中。
               </span>
             </label>
 
             <label className="block">
-              <span className="mb-2 block text-[10px] font-semibold tracking-[0.06em] text-white/56">
+              <span className="field-label">
                 Minecraft 版本
               </span>
               <input
@@ -311,10 +376,10 @@ export function InstanceFormDialog({
                 placeholder="1.21.1"
                 list="lumen-minecraft-versions"
                 autoComplete="off"
-                className={fieldClass}
+                className="input"
               />
-              <span className="mt-1.5 block text-[9px] text-white/30">
-                创建本身不下载文件；安装游戏或加载器时再校验并下载
+              <span className="field-help">
+                安装时验证版本并下载所需文件。
               </span>
             </label>
           </div>
@@ -325,102 +390,73 @@ export function InstanceFormDialog({
             ))}
           </datalist>
 
-          <div className="mt-2.5 flex items-center gap-1.5">
-            <span className="mr-1 text-[8px] font-bold tracking-[0.12em] text-white/26">
-              快速选择
-            </span>
+          <div
+            className="segmented mt-3 flex-wrap"
+            role="group"
+            aria-label="常用版本"
+          >
             {versionPresets.map((version) => (
               <button
                 key={version}
                 type="button"
                 onClick={() => updateMinecraftVersion(version)}
-                className={`rounded-full border px-2.5 py-1 font-display text-[8px] font-bold tracking-[0.04em] transition ${
-                  minecraftVersion === version
-                    ? "border-[#c5ff91]/24 bg-[#a8f57a]/10 text-[#d2ffa3]"
-                    : "border-white/8 bg-white/[0.025] text-white/38 hover:border-white/16 hover:text-white/72"
-                }`}
+                aria-pressed={minecraftVersion === version}
+                className="segmented-item font-code"
               >
                 {version}
               </button>
             ))}
           </div>
 
-          <div className="mt-4 rounded-[19px] border border-white/[0.07] bg-white/[0.028] p-4">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <span className="grid size-9 place-items-center rounded-[13px] bg-[#a8f57a]/8 text-[#c9ff99]">
-                  <Puzzle size={16} strokeWidth={1.7} />
-                </span>
-                <span>
-                  <strong className="block text-[11px] font-semibold text-white/88">
-                    模组加载器
-                  </strong>
-                  <span className="mt-0.5 block text-[9px] text-white/34">
-                    保留 Vanilla，或为模组生态创建 Fabric / Quilt / Forge 实例
-                  </span>
-                </span>
-              </div>
-              <span className="rounded-full border border-white/8 bg-black/18 px-2.5 py-1 text-[8px] font-semibold text-white/42">
-                {modLoader === "vanilla"
-                  ? "无 Mod 加载"
-                  : modLoader === "fabric"
-                    ? "Modrinth · Fabric"
-                    : modLoader === "quilt"
-                      ? "Modrinth · Quilt"
-                      : "Modrinth · Forge"}
-              </span>
+          <div className="mt-4 rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
+            <div className="flex items-center gap-2">
+              <Puzzle size={16} className="text-secondary" strokeWidth={1.7} />
+              <h3 className="text-[14px] font-semibold text-primary">Mod 加载器</h3>
             </div>
 
-            <div className="mt-3 grid grid-cols-4 gap-2">
+            <div
+              className="segmented mt-3 w-full"
+              role="group"
+              aria-label="Mod 加载器"
+            >
               {(
                 [
-                  ["vanilla", "Vanilla", "原版启动"],
-                  ["fabric", "Fabric", "Modrinth 生态"],
-                  ["quilt", "Quilt", "Fabric 兼容生态"],
-                  ["forge", "Forge", "经典 Mod 生态"],
+                  ["vanilla", "Vanilla"],
+                  ["fabric", "Fabric"],
+                  ["quilt", "Quilt"],
+                  ["forge", "Forge"],
                 ] as const
-              ).map(([loader, label, detail]) => {
-                const active = modLoader === loader;
-                return (
-                  <button
-                    key={loader}
-                    type="button"
-                    onClick={() => updateModLoader(loader)}
-                    className={`rounded-[14px] border px-3 py-2.5 text-left transition ${
-                      active
-                        ? "border-[#c5ff91]/24 bg-[#a8f57a]/10 text-[#d5ffa8]"
-                        : "border-white/8 bg-black/14 text-white/48 hover:border-white/16 hover:bg-white/[0.045] hover:text-white/78"
-                    }`}
-                  >
-                    <strong className="block text-[10px] font-semibold">
-                      {label}
-                    </strong>
-                    <span className="mt-0.5 block text-[8px] opacity-60">
-                      {detail}
-                    </span>
-                  </button>
-                );
-              })}
+              ).map(([loader, label]) => (
+                <button
+                  key={loader}
+                  type="button"
+                  aria-pressed={modLoader === loader}
+                  onClick={() => updateModLoader(loader)}
+                  className="segmented-item min-w-0 flex-1"
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
             {modLoader === "fabric" ||
             modLoader === "quilt" ||
             modLoader === "forge" ? (
-              <div className="mt-3 border-t border-white/[0.06] pt-3">
+              <div className="mt-4">
                 <label className="block">
-                  <span className="mb-2 block text-[9px] font-semibold tracking-[0.05em] text-white/48">
+                  <span className="field-label">
                     {modLoader === "quilt"
                       ? "Quilt"
                       : modLoader === "forge"
                         ? "Forge"
                         : "Fabric"}{" "}
-                    Loader 版本
+                    版本
                   </span>
                   <select
                     value={modLoaderVersion}
                     onChange={(event) => setModLoaderVersion(event.target.value)}
                     disabled={loaderCatalogLoading}
-                    className={`${fieldClass} appearance-none`}
+                    className="select"
                   >
                     <option value="">
                       {modLoader === "quilt"
@@ -433,145 +469,214 @@ export function InstanceFormDialog({
                       <option key={loader.version} value={loader.version}>
                         {loader.version}
                         {loader.stable
-                          ? " · Stable"
+                          ? " · 稳定版"
                           : loader.version === modLoaderVersion
                             ? " · 当前配置"
                             : modLoader === "quilt"
-                              ? " · Beta / Preview"
+                              ? " · 测试版"
                               : modLoader === "forge"
-                                ? " · Legacy / Beta"
-                                : " · Preview"}
+                                ? " · 旧版或测试版"
+                                : " · 测试版"}
                       </option>
                     ))}
                   </select>
                 </label>
-                <span className="mt-2 block text-[9px] leading-4 text-white/30">
+                <p
+                  className={
+                    loaderCatalogError ? "field-error" : "field-help"
+                  }
+                >
                   {loaderCatalogLoading
-                    ? `正在读取 ${modLoader === "quilt" ? "Quilt" : modLoader === "forge" ? "Forge Maven" : "Fabric Meta"} 的兼容 Loader 列表…`
+                    ? `正在读取兼容的 ${modLoader === "quilt" ? "Quilt" : modLoader === "forge" ? "Forge" : "Fabric"} 版本…`
                     : loaderCatalogError
-                      ? `加载器列表暂不可用，仍可自动选择：${loaderCatalogError}`
-                      : "创建后前往“模组”页安装 Loader；缺少的 Vanilla 基础版本会自动下载。"}
-                </span>
+                      ? `加载器列表不可用，仍可自动选择：${loaderCatalogError}`
+                      : "创建后在 Mods 页面安装对应加载器；缺少的基础版本会自动下载。"}
+                </p>
               </div>
             ) : (
-              <p className="mt-2.5 text-[9px] leading-4 text-white/30">
-                Vanilla 实例不会加载 Mod；Fabric、Quilt 或 Forge
-                实例需要先安装对应 Loader，才能在“模组”页搜索和安装 Mod。
+              <p className="field-help">
+                Vanilla 不加载 Mod。选择 Fabric、Quilt 或 Forge 后可继续创建，并在 Mods 页面安装加载器。
               </p>
             )}
           </div>
 
-          <div className="mt-4 rounded-[19px] border border-white/[0.07] bg-white/[0.028] p-4">
+          <div className="mt-4 rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
             <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <span className="grid size-9 place-items-center rounded-[13px] bg-[#a8f57a]/8 text-[#c9ff99]">
-                  <MemoryStick size={16} strokeWidth={1.7} />
-                </span>
-                <span>
-                  <strong className="block text-[11px] font-semibold text-white/88">
-                    内存分配
-                  </strong>
-                  <span className="mt-0.5 block text-[9px] text-white/34">
-                    每个实例独立保存 · {formatMemory(memoryGb * 1024)}
-                  </span>
+              <div className="flex items-center gap-2">
+                <MemoryStick size={16} className="text-secondary" strokeWidth={1.7} />
+                <span className="field-label" style={{ marginBottom: 0 }}>
+                  内存分配
                 </span>
               </div>
-              <span className="font-display text-[22px] leading-none font-semibold tracking-[-0.04em] text-white">
-                {memoryGb}
-                <small className="ml-1 text-[10px] font-semibold text-white/38">GB</small>
+              <span className="font-code text-[18px] font-semibold text-primary">
+                {formatMemory(memoryGb * 1024)}
               </span>
             </div>
-            <div className="mt-4 px-0.5">
-              <input
-                type="range"
-                min={2}
-                max={16}
-                step={1}
-                value={memoryGb}
-                aria-label="实例内存分配"
-                onChange={(event) => setMemoryGb(Number(event.target.value))}
-                className="memory-slider w-full cursor-pointer appearance-none bg-transparent"
-                style={{ "--range-progress": `${memoryProgress}%` } as CSSProperties}
-              />
-              <div className="mt-1.5 flex justify-between font-display text-[8px] font-bold tracking-[0.06em] text-white/28">
-                <span>2 GB</span>
-                <span>推荐 4–8 GB</span>
-                <span>16 GB</span>
-              </div>
+            <input
+              type="range"
+              min={2}
+              max={16}
+              step={1}
+              value={memoryGb}
+              aria-label="实例内存分配"
+              aria-valuetext={formatMemory(memoryGb * 1024)}
+              onChange={(event) => setMemoryGb(Number(event.target.value))}
+              className="memory-slider mt-3 w-full cursor-pointer"
+            />
+            <div className="mt-1 flex justify-between">
+              <span className="meta">2 GB</span>
+              <span className="meta">推荐 4–8 GB</span>
+              <span className="meta">16 GB</span>
             </div>
           </div>
 
-          <label className="mt-3.5 block">
-            <span className="mb-2 flex items-center justify-between gap-3">
-              <span className="flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.06em] text-white/56">
-                <Coffee size={12} className="text-[#c9ff99]" />
-                Java 路径
-                <span className="font-normal tracking-normal text-white/28">可选</span>
-              </span>
+          <div className="mt-5">
+            <div className="mb-2 flex items-center justify-between gap-3">
+              <h3 className="flex items-center gap-2 text-[13px] font-semibold text-primary">
+                <Coffee size={14} className="text-secondary" />
+                Java Runtime
+                <span className="text-xs font-normal text-tertiary">可选</span>
+              </h3>
               {javaPath && (
                 <button
                   type="button"
-                  onClick={() => setJavaPath("")}
-                  className="text-[9px] font-medium text-[#c8fb98]/70 transition hover:text-[#dfffc1]"
+                  onClick={() => {
+                    setJavaPath("");
+                    setJavaError(null);
+                    setJavaNotice(null);
+                  }}
+                  className="button button-ghost"
+                  style={{ minHeight: 32, padding: "0 8px", fontSize: 12 }}
                 >
                   清空并自动检测
                 </button>
               )}
-            </span>
-            <input
-              value={javaPath}
-              onChange={(event) => setJavaPath(event.target.value)}
-              maxLength={1024}
-              placeholder="留空则自动检测，或填写 java.exe 的完整路径"
-              spellCheck={false}
-              autoComplete="off"
-              className={`${fieldClass} font-mono text-[11px]`}
-            />
-            <span className="mt-1.5 block text-[9px] leading-4 text-white/30">
-              留空时由 LUMEN 自动检测或下载匹配的 Java Runtime
-            </span>
-          </label>
-
-          <div className="mt-4 rounded-[18px] border border-white/[0.065] bg-black/18 p-3.5">
-            <div className="flex items-center gap-2 text-[8px] font-bold tracking-[0.14em] text-[#c8fb98]/62">
-              <Database size={12} />
-              {isEdit ? "STORAGE / LOCAL FILES" : "STORAGE / WILL BE CREATED"}
             </div>
+
+            {"__TAURI_INTERNALS__" in window && (
+              <div className="mb-2">
+                <select
+                  aria-label="选择已安装的 Java Runtime"
+                  value={
+                    javaRuntimes.some(
+                      (runtime) => runtime.executable === javaPath,
+                    )
+                      ? javaPath
+                      : ""
+                  }
+                  disabled={javaLoading || submitting}
+                  onChange={(event) => {
+                    setJavaPath(event.target.value);
+                    setJavaError(null);
+                    setJavaNotice(null);
+                  }}
+                  className="select"
+                >
+                  <option value="">自动检测并选择兼容 Runtime</option>
+                  {javaPath.trim() &&
+                    !javaRuntimes.some(
+                      (runtime) => runtime.executable === javaPath,
+                    ) && (
+                      <option value={javaPath}>
+                        当前指定路径 · {formatJava(javaPath)}
+                      </option>
+                    )}
+                  {javaRuntimes.map((runtime) => (
+                    <option key={runtime.executable} value={runtime.executable}>
+                      {runtimeLabel(runtime)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <input
+                value={javaPath}
+                onChange={(event) => {
+                  setJavaPath(event.target.value);
+                  setJavaError(null);
+                  setJavaNotice(null);
+                }}
+                maxLength={1024}
+                placeholder="留空自动检测，或填写 java.exe 路径"
+                spellCheck={false}
+                autoComplete="off"
+                className="input font-code min-w-0 flex-1"
+              />
+              {"__TAURI_INTERNALS__" in window && (
+                <button
+                  type="button"
+                  disabled={javaLoading || submitting}
+                  onClick={() => void browseForJava()}
+                  className="button shrink-0"
+                >
+                  {javaLoading ? (
+                    <LoaderCircle size={14} className="animate-spin" />
+                  ) : (
+                    <FolderOpen size={14} />
+                  )}
+                  浏览
+                </button>
+              )}
+            </div>
+            <p className="field-help">
+              留空时按 Minecraft 版本自动选择；启动前会实际检测兼容性与可用性。
+            </p>
+            {javaNotice && (
+              <p className="mt-2 flex items-center gap-2 text-xs text-success">
+                <Check size={13} />
+                {javaNotice}
+              </p>
+            )}
+            {javaError && (
+              <p className="field-error flex items-start gap-2">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                {javaError}
+              </p>
+            )}
+          </div>
+
+          <div className="mt-5 border-t border-border pt-4">
+            <h3 className="flex items-center gap-2 text-[13px] font-semibold text-primary">
+              <Database size={14} className="text-secondary" />
+              存储位置
+            </h3>
             {isEdit ? (
-              <div className="mt-2.5 grid gap-2">
-                <div className="flex items-center gap-2.5">
-                  <FolderOpen size={13} className="shrink-0 text-white/34" />
-                  <span className="min-w-0 flex-1 truncate text-[9px] text-white/48" title={instance?.gameDirectory}>
+              <div className="mt-3 grid min-w-0 gap-2.5">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <FolderOpen size={14} className="shrink-0 text-tertiary" />
+                  <code
+                    className="font-code min-w-0 flex-1 break-all text-xs leading-5 text-secondary"
+                    title={instance?.gameDirectory}
+                  >
                     {instance?.gameDirectory}
-                  </span>
+                  </code>
                 </div>
-                <div className="flex items-center gap-2.5">
-                  <FileJson size={13} className="shrink-0 text-white/34" />
-                  <span className="min-w-0 flex-1 truncate text-[9px] text-white/48" title={instance?.configPath}>
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <FileJson size={14} className="shrink-0 text-tertiary" />
+                  <code
+                    className="font-code min-w-0 flex-1 break-all text-xs leading-5 text-secondary"
+                    title={instance?.configPath}
+                  >
                     {instance?.configPath}
-                  </span>
+                  </code>
                 </div>
-                <div className="mt-0.5 flex items-center justify-between border-t border-white/[0.06] pt-2 text-[8px] text-white/28">
+                <div className="meta flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
                   <span>创建于 {formatDateTime(instance?.createdAt ?? 0)}</span>
-                  <span>ID · {instance?.id}</span>
+                  <span className="font-code">ID · {instance?.id}</span>
                 </div>
               </div>
             ) : (
-              <div className="mt-2.5 grid gap-2">
+              <div className="mt-3 grid gap-2.5">
                 <div className="flex items-center gap-2.5">
-                  <FolderOpen size={13} className="shrink-0 text-white/34" />
-                  <span className="text-[9px] text-white/48">
+                  <FolderOpen size={14} className="shrink-0 text-tertiary" />
+                  <code className="font-code text-xs text-secondary">
                     instances/&lt;自动生成 ID&gt;/game/
-                  </span>
+                  </code>
                 </div>
-                <div className="flex items-center gap-2.5">
-                  <FileJson size={13} className="shrink-0 text-white/34" />
-                  <span className="text-[9px] text-white/48">
-                    独立实例目录与 instance.json 配置文件
-                  </span>
-                </div>
-                <p className="mt-0.5 border-t border-white/[0.06] pt-2 text-[8px] leading-4 text-white/30">
-                  将同时准备 saves、mods 与 config 子目录。所有数据保存在本机，重启后自动恢复。
+                <p className="field-help" style={{ marginTop: 0 }}>
+                  将创建 instance.json、saves、mods 与 config。
                 </p>
               </div>
             )}
@@ -580,26 +685,27 @@ export function InstanceFormDialog({
           {error && (
             <div
               role="alert"
-              className="mt-3.5 flex items-center gap-2.5 rounded-[14px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3.5 py-2.5 text-[10px] text-[#ffc0b6]"
+              className="mt-4 flex items-center gap-2 rounded-[var(--radius-medium)] border border-danger bg-surface px-3 py-2.5 text-[13px] text-danger"
             >
               <AlertTriangle size={14} className="shrink-0" />
               {error}
             </div>
           )}
+          </div>
 
-          <div className="sticky bottom-0 z-10 -mx-6 -mb-6 mt-5 flex items-center justify-end gap-2.5 border-t border-white/[0.07] bg-[#081410]/95 px-6 py-4 backdrop-blur-xl">
+          <div className="modal-footer shrink-0">
             <button
               type="button"
               onClick={closeDialog}
               disabled={submitting}
-              className="h-11 rounded-[15px] border border-white/10 bg-white/[0.035] px-5 text-[11px] font-semibold text-white/64 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-40"
+              className="button button-large"
             >
               取消
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="flex h-11 min-w-[136px] items-center justify-center gap-2 rounded-[15px] bg-[#b8ff80] px-5 text-[11px] font-bold text-[#0a1b13] shadow-[0_12px_28px_rgba(150,240,110,.16)] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-wait disabled:opacity-65"
+              className="button button-primary button-large min-w-[136px]"
             >
               {submitting ? (
                 <LoaderCircle size={15} className="animate-spin" />
@@ -652,7 +758,8 @@ export function DeleteInstanceDialog({
 
   return (
     <div
-      className="launch-overlay fixed inset-0 z-[84] grid place-items-center px-5"
+      className="modal-backdrop launch-overlay"
+      style={{ zIndex: 84 }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="delete-dialog-title"
@@ -661,55 +768,62 @@ export function DeleteInstanceDialog({
         type="button"
         tabIndex={-1}
         aria-label="关闭删除确认窗口"
-        className="absolute inset-0 cursor-default bg-[#020807]/78 backdrop-blur-[12px]"
+        className="absolute inset-0 cursor-default"
         onClick={() => !submitting && onClose()}
       />
 
-      <div className="launch-dialog-enter relative w-full max-w-[480px] overflow-hidden rounded-[28px] border border-white/12 bg-[#0b1513]/95 shadow-[0_40px_130px_rgba(0,0,0,.72),inset_0_1px_0_rgba(255,255,255,.09)] backdrop-blur-[32px]">
-        <div className="relative overflow-hidden px-6 pt-6 pb-5">
-          <div className="pointer-events-none absolute -top-20 -right-16 size-56 rounded-full bg-[#ff7868]/10 blur-[70px]" />
+      <div
+        className="modal-panel launch-dialog-enter"
+        style={{ width: "min(100%, 480px)" }}
+      >
+        <div className="modal-header items-start">
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="empty-state-icon shrink-0">
+              <AlertTriangle size={19} strokeWidth={1.8} />
+            </span>
+            <div className="min-w-0">
+              <h2
+                id="delete-dialog-title"
+                className="text-[21px] leading-tight font-semibold text-primary"
+              >
+                删除「{instance.name}」？
+              </h2>
+              <p className="subtitle" style={{ marginTop: 4 }}>
+                将删除该实例的独立游戏目录和全部文件。
+              </p>
+            </div>
+          </div>
           <button
             type="button"
             aria-label="关闭删除确认窗口"
             onClick={() => !submitting && onClose()}
-            className="absolute top-4 right-4 grid size-9 place-items-center rounded-full border border-white/10 bg-black/24 text-white/56 transition hover:bg-white/10 hover:text-white"
+            className="icon-button shrink-0"
           >
             <X size={16} strokeWidth={1.8} />
           </button>
+        </div>
 
-          <span className="relative grid size-12 place-items-center rounded-[17px] border border-[#ff9788]/20 bg-[#ff7c6b]/10 text-[#ffb0a4]">
-            <AlertTriangle size={21} strokeWidth={1.8} />
-          </span>
-          <h2
-            id="delete-dialog-title"
-            className="relative mt-4 text-[23px] leading-tight font-semibold tracking-[-0.03em] text-white"
-          >
-            删除「{instance.name}」？
-          </h2>
-          <p className="relative mt-2 text-[11px] leading-5 text-white/48">
-            这会同时删除该实例的独立游戏目录、配置文件以及其中的所有内容。
-          </p>
-
-          <div className="relative mt-4 rounded-[17px] border border-[#ff9183]/12 bg-[#ff7c6b]/[0.045] p-3.5">
-            <span className="flex items-center gap-2 text-[8px] font-bold tracking-[0.13em] text-[#ffb2a7]/68">
-              <FolderOpen size={12} />
-              将被永久删除
+        <div className="modal-body">
+          <div className="rounded-[var(--radius-medium)] border border-danger bg-sunken p-4">
+            <span className="flex items-center gap-2 text-[13px] font-semibold text-danger">
+              <FolderOpen size={14} />
+              删除目录
             </span>
             <code
-              className="mt-2 block truncate font-mono text-[9px] text-white/54"
+              className="font-code mt-1.5 block break-all text-xs leading-5 text-secondary"
               title={instance.instanceDirectory}
             >
               {instance.instanceDirectory}
             </code>
-            <p className="mt-2 text-[9px] leading-4 text-[#ffb2a7]/58">
-              此操作无法撤销，也不会移入回收站。
+            <p className="field-error">
+              此操作无法撤销，文件不会移入回收站。
             </p>
           </div>
 
           {error && (
             <div
               role="alert"
-              className="relative mt-3 flex items-center gap-2 rounded-[13px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3 py-2.5 text-[10px] text-[#ffc0b6]"
+              className="mt-4 flex items-center gap-2 rounded-[var(--radius-medium)] border border-danger bg-surface px-3 py-2.5 text-[13px] text-danger"
             >
               <AlertTriangle size={13} className="shrink-0" />
               {error}
@@ -717,13 +831,13 @@ export function DeleteInstanceDialog({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 border-t border-white/[0.07] bg-black/15 px-6 py-4">
+        <div className="modal-footer">
           <button
             type="button"
             autoFocus
             onClick={onClose}
             disabled={submitting}
-            className="h-11 rounded-[15px] border border-white/10 bg-white/[0.035] px-5 text-[11px] font-semibold text-white/66 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-40"
+            className="button button-large"
           >
             取消
           </button>
@@ -731,7 +845,7 @@ export function DeleteInstanceDialog({
             type="button"
             onClick={() => void confirmDelete()}
             disabled={submitting}
-            className="flex h-11 min-w-[108px] items-center justify-center gap-2 rounded-[15px] bg-[#f08375] px-4 text-[11px] font-bold text-[#230d0a] shadow-[0_12px_28px_rgba(240,131,117,.16)] transition hover:-translate-y-0.5 hover:bg-[#ff9b8e] disabled:cursor-wait disabled:opacity-65"
+            className="button button-danger button-large min-w-[112px]"
           >
             {submitting ? (
               <LoaderCircle size={15} className="animate-spin" />

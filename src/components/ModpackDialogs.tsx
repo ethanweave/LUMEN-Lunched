@@ -13,7 +13,6 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   X,
 } from "lucide-react";
 import {
@@ -269,7 +268,7 @@ export function ModpackDetailDialog({
 
   return createPortal(
     <div
-      className="launch-overlay fixed inset-0 z-[84] grid place-items-center px-5 py-4"
+      className="modal-backdrop launch-overlay"
       role="dialog"
       aria-modal="true"
       aria-labelledby="modpack-detail-title"
@@ -278,91 +277,80 @@ export function ModpackDetailDialog({
         type="button"
         tabIndex={-1}
         aria-label="关闭整合包详情窗口"
-        className="absolute inset-0 cursor-default bg-[#020807]/80 backdrop-blur-[12px]"
+        className="absolute inset-0 cursor-default"
         onClick={() => !installBusy && onClose()}
       />
 
-      <div className="launch-dialog-enter relative flex max-h-[calc(100vh-32px)] w-full max-w-[980px] flex-col overflow-hidden rounded-[30px] border border-white/13 bg-[#081410]/97 shadow-[0_42px_140px_rgba(0,0,0,.74),inset_0_1px_0_rgba(255,255,255,.1)] backdrop-blur-[34px]">
-        <div className="relative shrink-0 overflow-hidden border-b border-white/[0.07] px-6 pt-6 pb-5">
-          <div className="pointer-events-none absolute -top-24 -right-12 size-72 rounded-full bg-[#55dca8]/10 blur-[85px]" />
-          <button
-            type="button"
-            aria-label="关闭整合包详情窗口"
-            disabled={installBusy}
-            onClick={onClose}
-            className="absolute top-5 right-5 z-10 grid size-9 place-items-center rounded-full border border-white/11 bg-black/24 text-white/58 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-40"
-          >
-            <X size={16} strokeWidth={1.8} />
-          </button>
-
+      <div
+        className="modal-panel launch-dialog-enter flex flex-col"
+        style={{ width: "min(100%, 940px)" }}
+      >
+        <div className="modal-header shrink-0 items-start gap-4">
+          <div className="min-w-0 flex-1">
           {loading ? (
-            <div className="flex h-[88px] items-center gap-4">
-              <span className="grid size-14 place-items-center rounded-[18px] border border-white/10 bg-white/[0.04]">
-                <LoaderCircle size={20} className="animate-spin text-[#c9ff99]" />
+            <div className="flex min-h-14 items-center gap-4">
+              <span className="empty-state-icon">
+                <LoaderCircle size={20} className="animate-spin text-secondary" />
               </span>
-              <div>
-                <span className="text-[9px] font-bold tracking-[0.16em] text-[#c8fb98]/64">
-                  MODRINTH / MODPACK DETAILS
-                </span>
-                <strong className="mt-2 block text-[18px] font-semibold text-white/80">
-                  正在读取整合包与兼容版本…
-                </strong>
-              </div>
+              <strong className="block text-[20px] font-semibold text-primary">
+                正在读取整合包与兼容版本…
+              </strong>
             </div>
           ) : project ? (
-            <div className="relative flex items-center gap-4 pr-12">
+            <div className="flex min-w-0 items-center gap-4">
               <ModpackIcon
                 source={project.iconUrl}
                 alt={project.title}
-                className="size-[66px] rounded-[20px] border border-white/12"
+                className="size-16 rounded-[var(--radius-medium)] border border-border"
               />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 text-[9px] font-bold tracking-[0.16em] text-[#c8fb98]/68">
-                  <span className="size-1.5 rounded-full bg-[#b8ff7f] shadow-[0_0_9px_#b8ff7f]" />
-                  MODRINTH / MODPACK
-                </div>
                 <h2
                   id="modpack-detail-title"
-                  className="mt-1.5 truncate text-[24px] leading-tight font-semibold tracking-[-0.035em] text-white"
+                  className="truncate text-[23px] leading-tight font-semibold text-primary"
                 >
                   {project.title}
                 </h2>
-                <div className="mt-2 flex flex-wrap items-center gap-2 text-[9px] text-white/42">
+                <div className="meta mt-2 flex flex-wrap items-center gap-2">
                   <span>
-                    {project.author ? `by ${project.author}` : project.slug}
+                    {project.author ? `作者 ${project.author}` : project.slug}
                   </span>
-                  <span className="size-0.5 rounded-full bg-white/22" />
+                  <span>·</span>
                   <span className="flex items-center gap-1">
-                    <Download size={10} />
+                    <Download size={12} />
                     {formatCount(project.downloads)} 次下载
                   </span>
-                  <span className="size-0.5 rounded-full bg-white/22" />
+                  <span>·</span>
                   <span>更新于 {formatDate(project.dateModified)}</span>
                 </div>
               </div>
             </div>
           ) : (
-            <div className="flex h-[88px] items-center gap-4">
-              <span className="grid size-14 place-items-center rounded-[18px] border border-[#ff9585]/16 bg-[#ff7d6c]/8 text-[#ffb2a7]">
+            <div className="flex min-h-14 items-center gap-4">
+              <span className="empty-state-icon text-danger">
                 <AlertTriangle size={20} />
               </span>
-              <div>
-                <span className="text-[9px] font-bold tracking-[0.16em] text-[#ffc0b6]/68">
-                  MODRINTH / UNAVAILABLE
-                </span>
-                <strong className="mt-2 block text-[18px] font-semibold text-white/80">
-                  无法读取整合包详情
-                </strong>
-              </div>
+              <strong className="block text-[20px] font-semibold text-primary">
+                无法读取整合包详情
+              </strong>
             </div>
           )}
+          </div>
+          <button
+            type="button"
+            aria-label="关闭整合包详情窗口"
+            disabled={installBusy}
+            onClick={onClose}
+            className="icon-button shrink-0"
+          >
+            <X size={16} strokeWidth={1.7} />
+          </button>
         </div>
 
-        <div className="view-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        <div className="modal-body page-scroll min-h-0 flex-1">
           {loadError ? (
             <div
               role="alert"
-              className="flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 p-4 text-[10px] leading-5 text-[#ffc0b6]"
+              className="flex flex-wrap items-center justify-between gap-4 rounded-[var(--radius-medium)] border border-danger bg-surface p-4 text-[13px] leading-5 text-danger"
             >
               <span className="flex items-start gap-3">
                 <AlertTriangle size={16} className="mt-0.5 shrink-0" />
@@ -376,7 +364,7 @@ export function ModpackDetailDialog({
               <button
                 type="button"
                 onClick={() => setReloadToken((value) => value + 1)}
-                className="flex h-9 items-center gap-1.5 rounded-[12px] border border-white/10 bg-white/[0.05] px-3.5 text-[9px] font-semibold text-white/70 transition hover:bg-white/10 hover:text-white"
+                className="button"
               >
                 <RefreshCw size={12} />
                 重试
@@ -388,93 +376,76 @@ export function ModpackDetailDialog({
                 {[92, 170, 78].map((height) => (
                   <div
                     key={height}
-                    className="animate-pulse rounded-[20px] border border-white/[0.06] bg-white/[0.025]"
+                    className="card animate-pulse"
                     style={{ height }}
                   />
                 ))}
               </div>
-              <div className="h-[360px] animate-pulse rounded-[21px] border border-white/[0.06] bg-white/[0.025]" />
+              <div className="card h-[360px] animate-pulse" />
             </div>
           ) : project ? (
             <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_350px]">
               <div className="min-w-0">
-                <section className="rounded-[20px] border border-white/[0.075] bg-white/[0.025] p-4">
-                  <span className="text-[8px] font-bold tracking-[0.15em] text-white/30">
-                    ABOUT THIS MODPACK
-                  </span>
-                  <p className="mt-2.5 text-[11px] leading-5 font-medium text-white/72">
+                <section className="rounded-[var(--radius-medium)] border border-border bg-surface p-4">
+                  <h3 className="section-title">简介</h3>
+                  <p className="mt-2.5 text-[14px] leading-6 text-secondary">
                     {project.description}
                   </p>
                   <div className="mt-4 flex flex-wrap gap-1.5">
                     {project.displayCategories.slice(0, 10).map((category) => (
-                      <span
-                        key={category}
-                        className="rounded-full border border-white/8 bg-black/16 px-2.5 py-1 text-[8px] font-medium text-white/44"
-                      >
+                      <span key={category} className="badge">
                         {category}
                       </span>
                     ))}
                   </div>
                 </section>
 
-                <section className="mt-4 rounded-[20px] border border-white/[0.075] bg-black/16 p-4">
-                  <span className="text-[8px] font-bold tracking-[0.15em] text-white/30">
-                    README / DESCRIPTION
-                  </span>
-                  <div className="view-scroll mt-3 max-h-[230px] overflow-y-auto pr-2 text-[10px] leading-[1.85] whitespace-pre-wrap text-white/52">
+                <section className="mt-4 rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
+                  <h3 className="section-title">项目说明</h3>
+                  <div className="page-scroll mt-3 max-h-[230px] overflow-y-auto pr-2 text-[13px] leading-6 whitespace-pre-wrap text-secondary">
                     {project.body.trim() || "该项目未提供额外说明。"}
                   </div>
                 </section>
 
-                <div className="mt-4 grid grid-cols-2 gap-2.5">
-                  <div className="rounded-[16px] border border-white/[0.07] bg-white/[0.025] px-3.5 py-3">
-                    <span className="text-[8px] font-bold tracking-[0.12em] text-white/28">
-                      LOADER SUPPORT
-                    </span>
+                <div className="mt-4 grid grid-cols-2 gap-3">
+                  <div className="rounded-[var(--radius-medium)] border border-border bg-surface px-3.5 py-3">
+                    <span className="meta">支持加载器</span>
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       <LoaderBadges loaders={project.loaders} />
                     </div>
                   </div>
-                  <div className="rounded-[16px] border border-white/[0.07] bg-white/[0.025] px-3.5 py-3">
-                    <span className="text-[8px] font-bold tracking-[0.12em] text-white/28">
-                      GAME VERSIONS
-                    </span>
+                  <div className="rounded-[var(--radius-medium)] border border-border bg-surface px-3.5 py-3">
+                    <span className="meta">游戏版本</span>
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {project.gameVersions.slice(0, 6).map((version) => (
-                        <span
-                          key={version}
-                          className="rounded-full border border-white/8 bg-black/16 px-2 py-0.5 font-display text-[8px] text-white/52"
-                        >
+                        <span key={version} className="badge font-code">
                           {version}
                         </span>
                       ))}
                       {project.gameVersions.length > 6 && (
-                        <span className="px-1 py-0.5 text-[8px] text-white/32">
+                        <span className="meta">
                           +{project.gameVersions.length - 6}
                         </span>
                       )}
                       {project.gameVersions.length === 0 && (
-                        <span className="text-[8px] text-white/32">
-                          由版本清单决定
-                        </span>
+                        <span className="meta">由版本清单决定</span>
                       )}
                     </div>
                   </div>
                 </div>
 
-                <div className="mt-4 flex items-start gap-3 rounded-[18px] border border-[#c5ff91]/12 bg-gradient-to-br from-[#a8f57a]/[0.055] to-[#07120f]/35 p-4">
+                <div className="mt-4 flex items-start gap-3 rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
                   <ShieldCheck
                     size={17}
-                    className="mt-0.5 shrink-0 text-[#cfff9e]"
+                    className="mt-0.5 shrink-0 text-secondary"
                   />
                   <div>
-                    <strong className="block text-[10px] font-semibold text-white/82">
+                    <strong className="block text-[13px] font-semibold text-primary">
                       独立实例安装
                     </strong>
-                    <p className="mt-1 text-[9px] leading-5 text-white/42">
-                      整合包会创建新的独立实例与游戏目录，不会修改现有实例或存档。当前启动器支持
-                      Vanilla、Fabric、Quilt 与 Forge；NeoForge
-                      版本会被明确标记并阻止安装。
+                    <p className="subtitle mt-1">
+                      安装会创建独立实例与游戏目录，不会修改现有实例或存档。当前支持
+                      Vanilla、Fabric、Quilt 与 Forge；NeoForge 版本无法安装。
                     </p>
                   </div>
                 </div>
@@ -482,23 +453,16 @@ export function ModpackDetailDialog({
 
               <form
                 onSubmit={(event) => void handleInstall(event)}
-                className="min-w-0 self-start rounded-[21px] border border-[#c5ff91]/12 bg-gradient-to-b from-[#a8f57a]/[0.055] to-[#07120f]/44 p-4"
+                className="card min-w-0 self-start p-4"
               >
                 <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <span className="text-[8px] font-bold tracking-[0.15em] text-[#c8fb98]/68">
-                      AVAILABLE VERSIONS
-                    </span>
-                    <strong className="mt-1 block text-[12px] font-semibold text-white/88">
-                      选择要安装的版本
-                    </strong>
-                  </div>
-                  <span className="rounded-full border border-white/8 bg-black/18 px-2.5 py-1 text-[8px] text-white/42">
+                  <h3 className="section-title">选择版本</h3>
+                  <span className="badge font-code">
                     {versions.length} 个
                   </span>
                 </div>
 
-                <div className="mt-3 flex flex-wrap gap-1.5">
+                <div className="segmented mt-3 flex-wrap">
                   {versionTypes.map((filter) => {
                     const count =
                       filter === "all"
@@ -512,11 +476,7 @@ export function ModpackDetailDialog({
                         type="button"
                         aria-pressed={versionFilter === filter}
                         onClick={() => setVersionFilter(filter)}
-                        className={`rounded-full border px-2.5 py-1 text-[8px] font-semibold transition ${
-                          versionFilter === filter
-                            ? "border-[#c5ff91]/24 bg-[#a8f57a]/12 text-[#d4ffa7]"
-                            : "border-white/8 bg-black/14 text-white/38 hover:text-white/70"
-                        }`}
+                        className="segmented-item"
                       >
                         {filter === "all"
                           ? "全部"
@@ -527,11 +487,11 @@ export function ModpackDetailDialog({
                   })}
                 </div>
 
-                <div className="view-scroll mt-3 max-h-[230px] space-y-1.5 overflow-y-auto pr-1">
+                <div className="page-scroll mt-3 max-h-[230px] space-y-1.5 overflow-y-auto pr-1">
                   {filteredVersions.length === 0 ? (
-                    <div className="rounded-[15px] border border-dashed border-white/10 px-3 py-5 text-center text-[9px] leading-4 text-white/34">
-                      该筛选条件下没有可用版本。
-                    </div>
+                    <p className="meta px-3 py-5 text-center">
+                      此筛选条件下没有可用版本。
+                    </p>
                   ) : (
                     filteredVersions.map((version) => {
                       const selected = version.id === selectedVersionId;
@@ -548,25 +508,25 @@ export function ModpackDetailDialog({
                               : "当前仅支持 Vanilla、Fabric、Quilt 或 Forge，此版本不可安装"
                           }
                           onClick={() => setSelectedVersionId(version.id)}
-                          className={`w-full rounded-[14px] border px-3 py-2.5 text-left transition ${
+                          className={`w-full rounded-[var(--radius-small)] border px-3 py-2.5 text-left transition ${
                             selected
-                              ? "border-[#c5ff91]/28 bg-[#a8f57a]/10"
+                              ? "border-primary bg-sunken"
                               : supported
-                                ? "border-white/[0.065] bg-black/14 hover:border-white/14 hover:bg-white/[0.04]"
-                                : "cursor-not-allowed border-white/[0.045] bg-black/10 opacity-55"
+                                ? "border-border bg-surface hover:border-[var(--border-strong)] hover:bg-sunken"
+                                : "cursor-not-allowed border-border bg-surface opacity-55"
                           }`}
                         >
                           <span className="flex items-center justify-between gap-2">
-                            <strong className="min-w-0 truncate text-[10px] font-semibold text-white/86">
+                            <strong className="min-w-0 truncate text-[13px] font-semibold text-primary">
                               {version.versionNumber}
                             </strong>
                             <span
-                              className={`shrink-0 rounded-full px-2 py-0.5 text-[7px] font-bold uppercase ${
+                              className={`badge shrink-0 ${
                                 version.versionType === "release"
-                                  ? "bg-[#a8f57a]/10 text-[#d2ffa2]"
+                                  ? "badge-success"
                                   : version.versionType === "beta"
-                                    ? "bg-[#ffcb7c]/10 text-[#ffe0aa]"
-                                    : "bg-white/[0.055] text-white/42"
+                                    ? "badge-warning"
+                                    : ""
                               }`}
                             >
                               {modpackVersionTypeLabels[version.versionType] ??
@@ -576,7 +536,7 @@ export function ModpackDetailDialog({
                           <span className="mt-1.5 flex flex-wrap gap-1">
                             <LoaderBadges loaders={version.loaders} />
                           </span>
-                          <span className="mt-1.5 flex items-center justify-between gap-2 text-[8px] text-white/32">
+                          <span className="meta mt-1.5 flex items-center justify-between gap-2">
                             <span>{formatDate(version.datePublished)}</span>
                             <span>{formatCount(version.downloads)} 下载</span>
                           </span>
@@ -589,7 +549,7 @@ export function ModpackDetailDialog({
                 {!hasSupportedVersion && versions.length > 0 && (
                   <div
                     role="alert"
-                    className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ffd08d]/18 bg-[#ffd08d]/8 px-3 py-2.5 text-[9px] leading-4 text-[#ffe0aa]"
+                    className="mt-3 flex items-start gap-2 rounded-[var(--radius-small)] border border-warning bg-surface px-3 py-2.5 text-[12px] leading-5 text-warning"
                   >
                     <ShieldAlert size={13} className="mt-0.5 shrink-0" />
                     <span>
@@ -601,7 +561,7 @@ export function ModpackDetailDialog({
                 {hasSupportedVersion &&
                   !filteredHasSupported &&
                   filteredVersions.length > 0 && (
-                    <div className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ffd08d]/16 bg-[#ffd08d]/7 px-3 py-2.5 text-[9px] leading-4 text-[#ffe0aa]">
+                    <div className="mt-3 flex items-start gap-2 rounded-[var(--radius-small)] border border-warning bg-surface px-3 py-2.5 text-[12px] leading-5 text-warning">
                       <Info size={13} className="mt-0.5 shrink-0" />
                       <span>
                         当前版本类型下没有适用于 Vanilla / Fabric / Quilt /
@@ -610,19 +570,19 @@ export function ModpackDetailDialog({
                     </div>
                   )}
 
-                <div className="mt-3 border-t border-white/[0.07] pt-3">
+                <div className="mt-3 border-t border-border pt-3">
                   {inspectionLoading ? (
-                    <div className="flex items-center gap-2 rounded-[14px] border border-white/[0.06] bg-black/14 px-3 py-2.5 text-[9px] text-white/42">
+                    <div className="flex items-center gap-2 rounded-[var(--radius-small)] bg-sunken px-3 py-2.5 text-[12px] text-secondary">
                       <LoaderCircle
                         size={13}
-                        className="animate-spin text-[#c9ff99]"
+                        className="animate-spin"
                       />
                       正在检查 .mrpack 清单与加载器版本…
                     </div>
                   ) : inspectionError ? (
                     <div
                       role="alert"
-                      className="flex items-start gap-2 rounded-[14px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3 py-2.5 text-[9px] leading-4 text-[#ffc0b6]"
+                      className="flex items-start gap-2 rounded-[var(--radius-small)] border border-danger bg-surface px-3 py-2.5 text-[12px] leading-5 text-danger"
                     >
                       <ShieldAlert size={13} className="mt-0.5 shrink-0" />
                       <span className="min-w-0 break-words">
@@ -631,28 +591,24 @@ export function ModpackDetailDialog({
                     </div>
                   ) : inspection ? (
                     <div>
-                      <span className="flex items-center gap-1.5 text-[8px] font-bold tracking-[0.12em] text-[#c8fb98]/64">
-                        <BadgeCheck size={11} />
-                        ARCHIVE INSPECTION · 已校验
+                      <span className="flex items-center gap-1.5 text-[12px] font-semibold text-secondary">
+                        <BadgeCheck size={13} />
+                        安装清单已校验
                       </span>
-                      <div className="mt-2 grid grid-cols-2 gap-1.5">
-                        <div className="rounded-[12px] bg-black/16 px-2.5 py-2">
-                          <span className="block text-[7px] tracking-[0.08em] text-white/28">
-                            MINECRAFT
-                          </span>
-                          <strong className="mt-0.5 block text-[9px] font-semibold text-white/72">
+                      <div className="mt-2 grid grid-cols-2 gap-2">
+                        <div className="rounded-[var(--radius-small)] bg-sunken px-2.5 py-2">
+                          <span className="meta block">Minecraft</span>
+                          <strong className="mt-0.5 block font-code text-[12px] font-semibold text-primary">
                             {inspection.minecraftVersion}
                           </strong>
                         </div>
-                        <div className="rounded-[12px] bg-black/16 px-2.5 py-2">
-                          <span className="block text-[7px] tracking-[0.08em] text-white/28">
-                            LOADER
-                          </span>
+                        <div className="rounded-[var(--radius-small)] bg-sunken px-2.5 py-2">
+                          <span className="meta block">加载器</span>
                           <strong
-                            className={`mt-0.5 block text-[9px] font-semibold ${
+                            className={`mt-0.5 block text-[12px] font-semibold ${
                               inspectionSupported
-                                ? "text-white/72"
-                                : "text-[#ffe0aa]"
+                                ? "text-primary"
+                                : "text-warning"
                             }`}
                           >
                             {formatLoaderVersion(
@@ -661,20 +617,16 @@ export function ModpackDetailDialog({
                             )}
                           </strong>
                         </div>
-                        <div className="rounded-[12px] bg-black/16 px-2.5 py-2">
-                          <span className="block text-[7px] tracking-[0.08em] text-white/28">
-                            FILES / SIZE
-                          </span>
-                          <strong className="mt-0.5 block text-[9px] font-semibold text-white/72">
+                        <div className="rounded-[var(--radius-small)] bg-sunken px-2.5 py-2">
+                          <span className="meta block">文件与大小</span>
+                          <strong className="mt-0.5 block text-[12px] font-semibold text-primary">
                             {inspection.files} 个 ·{" "}
                             {formatBytes(inspection.totalBytes)}
                           </strong>
                         </div>
-                        <div className="rounded-[12px] bg-black/16 px-2.5 py-2">
-                          <span className="block text-[7px] tracking-[0.08em] text-white/28">
-                            OVERRIDES
-                          </span>
-                          <strong className="mt-0.5 block text-[9px] font-semibold text-white/72">
+                        <div className="rounded-[var(--radius-small)] bg-sunken px-2.5 py-2">
+                          <span className="meta block">覆盖文件</span>
+                          <strong className="mt-0.5 block text-[12px] font-semibold text-primary">
                             {inspection.overrides} 项
                           </strong>
                         </div>
@@ -682,7 +634,7 @@ export function ModpackDetailDialog({
                       {!inspectionSupported && (
                         <div
                           role="alert"
-                          className="mt-2.5 flex items-start gap-2 rounded-[13px] border border-[#ffd08d]/18 bg-[#ffd08d]/8 px-3 py-2.5 text-[9px] leading-4 text-[#ffe0aa]"
+                          className="mt-2.5 flex items-start gap-2 rounded-[var(--radius-small)] border border-warning bg-surface px-3 py-2.5 text-[12px] leading-5 text-warning"
                         >
                           <ShieldAlert size={13} className="mt-0.5 shrink-0" />
                           <span>
@@ -694,12 +646,12 @@ export function ModpackDetailDialog({
                         </div>
                       )}
                       {inspection.warnings.length > 0 && (
-                        <div className="mt-2.5 rounded-[13px] border border-[#ffd08d]/14 bg-[#ffd08d]/6 px-3 py-2.5">
-                          <span className="flex items-center gap-1.5 text-[8px] font-semibold text-[#ffe0aa]/82">
-                            <Info size={11} />
+                        <div className="mt-2.5 rounded-[var(--radius-small)] border border-warning bg-surface px-3 py-2.5">
+                          <span className="flex items-center gap-1.5 text-[12px] font-semibold text-warning">
+                            <Info size={13} />
                             {inspection.warnings.length} 条安装提示
                           </span>
-                          <ul className="mt-1.5 space-y-1 text-[8px] leading-4 text-white/42">
+                          <ul className="mt-1.5 space-y-1 text-[12px] leading-5 text-secondary">
                             {inspection.warnings.slice(0, 4).map((warning) => (
                               <li key={warning}>· {warning}</li>
                             ))}
@@ -708,17 +660,17 @@ export function ModpackDetailDialog({
                       )}
                     </div>
                   ) : !selectedSupported && versions.length > 0 ? (
-                    <div className="rounded-[14px] border border-dashed border-white/10 px-3 py-3 text-[9px] leading-4 text-white/34">
+                    <p className="meta rounded-[var(--radius-small)] border border-border px-3 py-3">
                       请选择一个兼容 Vanilla、Fabric、Quilt 或 Forge
                       的版本以检查安装清单。
-                    </div>
+                    </p>
                   ) : null}
                 </div>
 
                 <label className="mt-3 block">
-                  <span className="mb-1.5 flex items-center justify-between gap-2 text-[8px] font-bold tracking-[0.12em] text-white/36">
-                    <span>新实例名称</span>
-                    <span className="font-normal tracking-normal text-white/24">
+                  <span className="field-label flex items-center justify-between gap-2">
+                    <span>实例名称</span>
+                    <span className="meta font-normal">
                       创建后仍可重命名
                     </span>
                   </span>
@@ -731,7 +683,7 @@ export function ModpackDetailDialog({
                     autoComplete="off"
                     spellCheck={false}
                     placeholder="输入新实例名称"
-                    className="h-10 w-full rounded-[13px] border border-white/10 bg-black/24 px-3 text-[10px] font-medium text-white outline-none transition placeholder:text-white/24 focus:border-[#b8ff80]/42 focus:bg-black/34 disabled:opacity-50"
+                    className="input"
                   />
                 </label>
 
@@ -750,7 +702,7 @@ export function ModpackDetailDialog({
                 {installError && (
                   <div
                     role="alert"
-                    className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3 py-2.5 text-[9px] leading-4 text-[#ffc0b6]"
+                    className="mt-3 flex items-start gap-2 rounded-[var(--radius-small)] border border-danger bg-surface px-3 py-2.5 text-[12px] leading-5 text-danger"
                   >
                     <AlertTriangle size={13} className="mt-0.5 shrink-0" />
                     <span className="min-w-0 break-words">{installError}</span>
@@ -767,14 +719,12 @@ export function ModpackDetailDialog({
                     inspectionLoading ||
                     !instanceName.trim()
                   }
-                  className="mt-4 flex h-11 w-full items-center justify-center gap-2 rounded-[15px] bg-[#b8ff80] px-4 text-[11px] font-bold text-[#0a1b13] shadow-[0_12px_28px_rgba(150,240,110,.16)] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:translate-y-0"
+                  className="button button-primary button-large mt-4 w-full"
                 >
                   {installBusy ? (
                     <LoaderCircle size={15} className="animate-spin" />
-                  ) : selectedVersion?.versionType === "release" ? (
-                    <PackageOpen size={15} />
                   ) : (
-                    <Sparkles size={15} />
+                    <PackageOpen size={15} />
                   )}
                   {installBusy
                     ? "正在安装整合包…"
@@ -788,9 +738,8 @@ export function ModpackDetailDialog({
                             : "请选择兼容版本"
                         : "安装整合包"}
                 </button>
-                <p className="mt-2 text-center text-[8px] leading-4 text-white/28">
-                  支持 Vanilla / Fabric / Quilt / Forge · 安装前由 Rust 校验
-                  .mrpack 清单、文件大小与哈希
+                <p className="meta mt-2 text-center">
+                  安装前会校验 .mrpack 清单、文件大小与哈希
                 </p>
               </form>
             </div>
@@ -880,7 +829,7 @@ export function ModpackImportDialog({
 
   return createPortal(
     <div
-      className="launch-overlay fixed inset-0 z-[86] grid place-items-center px-5 py-4"
+      className="modal-backdrop launch-overlay"
       role="dialog"
       aria-modal="true"
       aria-labelledby="modpack-import-title"
@@ -889,86 +838,75 @@ export function ModpackImportDialog({
         type="button"
         tabIndex={-1}
         aria-label="关闭导入整合包窗口"
-        className="absolute inset-0 cursor-default bg-[#020807]/80 backdrop-blur-[12px]"
+        className="absolute inset-0 cursor-default"
         onClick={() => !busy && onClose()}
       />
-      <div className="launch-dialog-enter relative flex max-h-[calc(100vh-32px)] w-full max-w-[600px] flex-col overflow-hidden rounded-[30px] border border-white/13 bg-[#081410]/97 shadow-[0_42px_140px_rgba(0,0,0,.74),inset_0_1px_0_rgba(255,255,255,.1)] backdrop-blur-[34px]">
-        <div className="relative shrink-0 overflow-hidden border-b border-white/[0.07] px-6 pt-6 pb-5">
-          <div className="pointer-events-none absolute -top-24 -right-12 size-72 rounded-full bg-[#55dca8]/10 blur-[85px]" />
-          <button
-            type="button"
-            aria-label="关闭导入整合包窗口"
-            disabled={busy}
-            onClick={onClose}
-            className="absolute top-5 right-5 z-10 grid size-9 place-items-center rounded-full border border-white/11 bg-black/24 text-white/58 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-40"
-          >
-            <X size={16} strokeWidth={1.8} />
-          </button>
-          <div className="flex items-center gap-4 pr-12">
-            <span className="grid size-14 shrink-0 place-items-center rounded-[18px] border border-[#c5ff91]/16 bg-[#a8f57a]/8 text-[#d2ffa2]">
+      <div
+        className="modal-panel launch-dialog-enter flex flex-col"
+        style={{ width: "min(100%, 620px)" }}
+      >
+        <div className="modal-header shrink-0 items-start">
+          <div className="flex min-w-0 flex-1 items-center gap-4">
+            <span className="empty-state-icon shrink-0">
               <FileArchive size={22} strokeWidth={1.7} />
             </span>
             <div className="min-w-0">
-              <div className="flex items-center gap-2 text-[9px] font-bold tracking-[0.16em] text-[#c8fb98]/68">
-                <span className="size-1.5 rounded-full bg-[#b8ff7f] shadow-[0_0_9px_#b8ff7f]" />
-                LOCAL ARCHIVE / INSPECTED
-              </div>
               <h2
                 id="modpack-import-title"
-                className="mt-1.5 truncate text-[23px] leading-tight font-semibold tracking-[-0.035em] text-white"
+                className="truncate text-[23px] leading-tight font-semibold text-primary"
               >
                 导入本地整合包
               </h2>
               <p
-                className="mt-1 truncate text-[8px] text-white/32"
+                className="meta mt-1 truncate font-code"
                 title={path}
               >
                 {inspection.fileName}
               </p>
             </div>
           </div>
+          <button
+            type="button"
+            aria-label="关闭导入整合包窗口"
+            disabled={busy}
+            onClick={onClose}
+            className="icon-button shrink-0"
+          >
+            <X size={16} strokeWidth={1.7} />
+          </button>
         </div>
 
         <form
           onSubmit={(event) => void handleImport(event)}
-          className="view-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5"
+          className="flex min-h-0 flex-1 flex-col"
         >
-          <div className="rounded-[20px] border border-white/[0.075] bg-white/[0.025] p-4">
-            <span className="text-[8px] font-bold tracking-[0.15em] text-white/30">
-              ARCHIVE SUMMARY
-            </span>
-            <div className="mt-3 grid grid-cols-2 gap-2.5">
-              <div className="rounded-[14px] bg-black/18 px-3 py-2.5">
-                <span className="block text-[7px] tracking-[0.1em] text-white/28">
-                  MODPACK
-                </span>
-                <strong className="mt-1 block truncate text-[10px] font-semibold text-white/82">
+          <div className="modal-body page-scroll min-h-0 flex-1">
+            <section className="rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
+              <h3 className="section-title">整合包信息</h3>
+              <div className="mt-3 grid grid-cols-2 gap-2.5">
+              <div className="rounded-[var(--radius-small)] bg-surface px-3 py-2.5">
+                <span className="meta block">整合包</span>
+                <strong className="mt-1 block truncate text-[13px] font-semibold text-primary">
                   {inspection.packName}
                 </strong>
               </div>
-              <div className="rounded-[14px] bg-black/18 px-3 py-2.5">
-                <span className="block text-[7px] tracking-[0.1em] text-white/28">
-                  VERSION
-                </span>
-                <strong className="mt-1 block truncate text-[10px] font-semibold text-white/82">
+              <div className="rounded-[var(--radius-small)] bg-surface px-3 py-2.5">
+                <span className="meta block">版本</span>
+                <strong className="mt-1 block truncate text-[13px] font-semibold text-primary">
                   {inspection.versionNumber}
                 </strong>
               </div>
-              <div className="rounded-[14px] bg-black/18 px-3 py-2.5">
-                <span className="block text-[7px] tracking-[0.1em] text-white/28">
-                  MINECRAFT
-                </span>
-                <strong className="mt-1 block text-[10px] font-semibold text-white/82">
+              <div className="rounded-[var(--radius-small)] bg-surface px-3 py-2.5">
+                <span className="meta block">Minecraft</span>
+                <strong className="mt-1 block font-code text-[13px] font-semibold text-primary">
                   {inspection.minecraftVersion}
                 </strong>
               </div>
-              <div className="rounded-[14px] bg-black/18 px-3 py-2.5">
-                <span className="block text-[7px] tracking-[0.1em] text-white/28">
-                  LOADER
-                </span>
+              <div className="rounded-[var(--radius-small)] bg-surface px-3 py-2.5">
+                <span className="meta block">加载器</span>
                 <strong
-                  className={`mt-1 block truncate text-[10px] font-semibold ${
-                    supported ? "text-white/82" : "text-[#ffe0aa]"
+                  className={`mt-1 block truncate text-[13px] font-semibold ${
+                    supported ? "text-primary" : "text-warning"
                   }`}
                 >
                   {formatLoaderVersion(
@@ -977,122 +915,118 @@ export function ModpackImportDialog({
                   )}
                 </strong>
               </div>
-              <div className="rounded-[14px] bg-black/18 px-3 py-2.5">
-                <span className="block text-[7px] tracking-[0.1em] text-white/28">
-                  FILES / SIZE
-                </span>
-                <strong className="mt-1 flex items-center gap-1.5 text-[10px] font-semibold text-white/82">
-                  <HardDrive size={11} className="text-[#cfff9e]" />
+              <div className="rounded-[var(--radius-small)] bg-surface px-3 py-2.5">
+                <span className="meta block">文件与大小</span>
+                <strong className="mt-1 flex items-center gap-1.5 text-[13px] font-semibold text-primary">
+                  <HardDrive size={13} className="text-secondary" />
                   {inspection.files} 个 · {formatBytes(inspection.totalBytes)}
                 </strong>
               </div>
-              <div className="rounded-[14px] bg-black/18 px-3 py-2.5">
-                <span className="block text-[7px] tracking-[0.1em] text-white/28">
-                  OVERRIDES
-                </span>
-                <strong className="mt-1 flex items-center gap-1.5 text-[10px] font-semibold text-white/82">
-                  <Layers3 size={11} className="text-[#cfff9e]" />
+              <div className="rounded-[var(--radius-small)] bg-surface px-3 py-2.5">
+                <span className="meta block">覆盖文件</span>
+                <strong className="mt-1 flex items-center gap-1.5 text-[13px] font-semibold text-primary">
+                  <Layers3 size={13} className="text-secondary" />
                   {inspection.overrides} 项
                 </strong>
               </div>
+              </div>
+
+              {!supported && (
+                <div
+                  role="alert"
+                  className="mt-3 flex items-start gap-2 rounded-[var(--radius-small)] border border-warning bg-surface px-3.5 py-3 text-[12px] leading-5 text-warning"
+                >
+                  <ShieldAlert size={14} className="mt-0.5 shrink-0" />
+                  <span>
+                    当前暂不支持{" "}
+                    {formatLoaderVersion(
+                      inspection.loader,
+                      inspection.loaderVersion,
+                    )}{" "}
+                    整合包，已阻止导入（NeoForge 暂未支持）。
+                  </span>
+                </div>
+              )}
+
+              {inspection.warnings.length > 0 && (
+                <div className="mt-3 rounded-[var(--radius-small)] border border-warning bg-surface px-3.5 py-3">
+                  <span className="flex items-center gap-1.5 text-[12px] font-semibold text-warning">
+                    <Info size={13} />
+                    检查提示 · {inspection.warnings.length} 条
+                  </span>
+                  <ul className="mt-1.5 space-y-1 text-[12px] leading-5 text-secondary">
+                    {inspection.warnings.slice(0, 5).map((warning) => (
+                      <li key={warning}>· {warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
+
+            <label className="mt-4 block">
+              <span className="field-label flex items-center justify-between gap-2">
+                <span>实例名称</span>
+                <span className="meta font-normal">
+                  导入不会修改现有实例
+                </span>
+              </span>
+              <input
+                value={instanceName}
+                onChange={(event) => setInstanceName(event.target.value)}
+                maxLength={48}
+                disabled={busy}
+                autoFocus
+                aria-label="导入后的新实例名称"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="输入新实例名称"
+                className="input"
+              />
+            </label>
+
+            <div className="mt-3 flex items-start gap-2.5 rounded-[var(--radius-medium)] border border-border bg-sunken px-3.5 py-3 text-[13px] leading-5 text-secondary">
+              <ShieldCheck size={15} className="mt-0.5 shrink-0" />
+              <span>
+                导入会在独立实例目录中解压清单、Mod 与 overrides，并校验文件哈希，不会覆盖已有存档或其他实例。
+              </span>
             </div>
 
-            {!supported && (
+            {(busy || activeProgress) && (
+              <div className="mt-3">
+                <OperationProgress
+                  progress={activeProgress}
+                  busy={busy}
+                  fallbackMessage="正在解析 .mrpack 并准备导入…"
+                  cancelling={cancelling}
+                  onCancel={() => void handleCancelOperation()}
+                />
+              </div>
+            )}
+
+            {error && (
               <div
                 role="alert"
-                className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ffd08d]/20 bg-[#ffd08d]/8 px-3.5 py-3 text-[9px] leading-5 text-[#ffe0aa]"
+                className="mt-3 flex items-start gap-2 rounded-[var(--radius-small)] border border-danger bg-surface px-3.5 py-2.5 text-[12px] leading-5 text-danger"
               >
-                <ShieldAlert size={14} className="mt-0.5 shrink-0" />
-                <span>
-                  当前启动器暂不支持此加载器，检测到{" "}
-                  {formatLoaderVersion(
-                    inspection.loader,
-                    inspection.loaderVersion,
-                  )}
-                  。为避免创建无法启动的实例，已阻止导入此加载器的整合包（NeoForge
-                  暂未支持）。
-                </span>
-              </div>
-            )}
-
-            {inspection.warnings.length > 0 && (
-              <div className="mt-3 rounded-[14px] border border-[#ffd08d]/14 bg-[#ffd08d]/6 px-3.5 py-3">
-                <span className="flex items-center gap-1.5 text-[8px] font-semibold text-[#ffe0aa]/82">
-                  <Info size={12} />
-                  检查提示 · {inspection.warnings.length} 条
-                </span>
-                <ul className="mt-1.5 space-y-1 text-[8px] leading-4 text-white/42">
-                  {inspection.warnings.slice(0, 5).map((warning) => (
-                    <li key={warning}>· {warning}</li>
-                  ))}
-                </ul>
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">{error}</span>
               </div>
             )}
           </div>
 
-          <label className="mt-4 block">
-            <span className="mb-1.5 flex items-center justify-between gap-2 text-[8px] font-bold tracking-[0.12em] text-white/36">
-              <span>新实例名称</span>
-              <span className="font-normal tracking-normal text-white/24">
-                导入不会修改现有实例
-              </span>
-            </span>
-            <input
-              value={instanceName}
-              onChange={(event) => setInstanceName(event.target.value)}
-              maxLength={48}
-              disabled={busy}
-              autoFocus
-              aria-label="导入后的新实例名称"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="输入新实例名称"
-              className="h-11 w-full rounded-[14px] border border-white/10 bg-black/24 px-3.5 text-[11px] font-medium text-white outline-none transition placeholder:text-white/24 focus:border-[#b8ff80]/42 focus:bg-black/34 disabled:opacity-50"
-            />
-          </label>
-
-          <div className="mt-3 flex items-start gap-2.5 rounded-[15px] border border-[#c5ff91]/12 bg-[#a8f57a]/[0.045] px-3.5 py-3 text-[9px] leading-5 text-white/46">
-            <ShieldCheck size={15} className="mt-0.5 shrink-0 text-[#cfff9e]" />
-            <span>
-              导入会在独立实例目录中解压清单、Mod 与 overrides，并校验文件哈希；不会覆盖已有存档或其他实例。
-            </span>
-          </div>
-
-          {(busy || activeProgress) && (
-            <div className="mt-3">
-              <OperationProgress
-                progress={activeProgress}
-                busy={busy}
-                fallbackMessage="正在解析 .mrpack 并准备导入…"
-                cancelling={cancelling}
-                onCancel={() => void handleCancelOperation()}
-              />
-            </div>
-          )}
-
-          {error && (
-            <div
-              role="alert"
-              className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3.5 py-2.5 text-[9px] leading-4 text-[#ffc0b6]"
-            >
-              <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{error}</span>
-            </div>
-          )}
-
-          <div className="sticky bottom-0 z-10 -mx-6 -mb-5 mt-5 flex items-center justify-end gap-2.5 border-t border-white/[0.07] bg-[#081410]/95 px-6 py-4 backdrop-blur-xl">
+          <div className="modal-footer shrink-0">
             <button
               type="button"
               onClick={onClose}
               disabled={busy}
-              className="h-11 rounded-[15px] border border-white/10 bg-white/[0.035] px-5 text-[10px] font-semibold text-white/64 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-40"
+              className="button button-large"
             >
               取消
             </button>
             <button
               type="submit"
               disabled={busy || !supported || !instanceName.trim()}
-              className="flex h-11 min-w-[132px] items-center justify-center gap-2 rounded-[15px] bg-[#b8ff80] px-5 text-[10px] font-bold text-[#0a1b13] shadow-[0_12px_28px_rgba(150,240,110,.16)] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:translate-y-0"
+              className="button button-primary button-large min-w-[132px]"
             >
               {busy ? (
                 <LoaderCircle size={14} className="animate-spin" />
@@ -1187,7 +1121,7 @@ export function ModpackUpdateDialog({
 
   return createPortal(
     <div
-      className="launch-overlay fixed inset-0 z-[86] grid place-items-center px-5 py-4"
+      className="modal-backdrop launch-overlay"
       role="dialog"
       aria-modal="true"
       aria-labelledby="modpack-update-title"
@@ -1196,72 +1130,64 @@ export function ModpackUpdateDialog({
         type="button"
         tabIndex={-1}
         aria-label="关闭更新整合包窗口"
-        className="absolute inset-0 cursor-default bg-[#020807]/80 backdrop-blur-[12px]"
+        className="absolute inset-0 cursor-default"
         onClick={() => !busy && onClose()}
       />
-      <div className="launch-dialog-enter relative flex max-h-[calc(100vh-32px)] w-full max-w-[620px] flex-col overflow-hidden rounded-[30px] border border-white/13 bg-[#081410]/97 shadow-[0_42px_140px_rgba(0,0,0,.74),inset_0_1px_0_rgba(255,255,255,.1)] backdrop-blur-[34px]">
-        <div className="relative shrink-0 overflow-hidden border-b border-white/[0.07] px-6 pt-6 pb-5">
-          <div className="pointer-events-none absolute -top-24 -right-12 size-72 rounded-full bg-[#55dca8]/10 blur-[85px]" />
+      <div
+        className="modal-panel launch-dialog-enter flex flex-col"
+        style={{ width: "min(100%, 620px)" }}
+      >
+        <div className="modal-header shrink-0 items-start">
+          <div className="flex min-w-0 flex-1 items-center gap-4">
+            <ModpackIcon
+              source={pack.iconUrl}
+              alt={pack.title}
+              className="size-16 rounded-[var(--radius-medium)] border border-border"
+            />
+            <div className="min-w-0">
+              <h2
+                id="modpack-update-title"
+                className="truncate text-[23px] leading-tight font-semibold text-primary"
+              >
+                更新「{pack.title}」
+              </h2>
+              <p className="meta mt-1 truncate">
+                实例「{pack.instanceName}」 ·{" "}
+                {formatLoaderVersion(pack.loader, pack.loaderVersion)}
+              </p>
+            </div>
+          </div>
           <button
             type="button"
             aria-label="关闭更新整合包窗口"
             disabled={busy}
             onClick={onClose}
-            className="absolute top-5 right-5 z-10 grid size-9 place-items-center rounded-full border border-white/11 bg-black/24 text-white/58 transition hover:bg-white/10 hover:text-white disabled:cursor-wait disabled:opacity-40"
+            className="icon-button shrink-0"
           >
-            <X size={16} strokeWidth={1.8} />
+            <X size={16} strokeWidth={1.7} />
           </button>
-          <div className="flex items-center gap-4 pr-12">
-            <ModpackIcon
-              source={pack.iconUrl}
-              alt={pack.title}
-              className="size-[62px] rounded-[19px] border border-white/12"
-            />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-[9px] font-bold tracking-[0.16em] text-[#c8fb98]/68">
-                <span className="size-1.5 rounded-full bg-[#b8ff7f] shadow-[0_0_9px_#b8ff7f]" />
-                MODPACK UPDATE / SAFE REPLACE
-              </div>
-              <h2
-                id="modpack-update-title"
-                className="mt-1.5 truncate text-[23px] leading-tight font-semibold tracking-[-0.035em] text-white"
-              >
-                更新「{pack.title}」
-              </h2>
-              <p className="mt-1 truncate text-[9px] text-white/38">
-                实例「{pack.instanceName}」 · {formatLoaderVersion(
-                  pack.loader,
-                  pack.loaderVersion,
-                )}
-              </p>
-            </div>
-          </div>
         </div>
 
-        <div className="view-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
-          <div className="flex items-center gap-3 rounded-[20px] border border-white/[0.075] bg-white/[0.025] p-4">
-            <div className="min-w-0 flex-1 rounded-[15px] bg-black/18 px-3.5 py-3">
-              <span className="block text-[7px] font-bold tracking-[0.12em] text-white/28">
-                CURRENT
-              </span>
-              <strong className="mt-1 block truncate text-[12px] font-semibold text-white/72">
+        <div className="modal-body page-scroll min-h-0 flex-1">
+          <div className="flex items-center gap-3 rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
+            <div className="min-w-0 flex-1 rounded-[var(--radius-small)] bg-surface px-3.5 py-3">
+              <span className="meta block">当前版本</span>
+              <strong className="mt-1 block truncate font-code text-[14px] font-semibold text-primary">
                 {info.currentVersionNumber ?? pack.versionNumber}
               </strong>
-              <span className="mt-1 block text-[8px] text-white/32">
+              <span className="meta mt-1 block">
                 Minecraft {pack.minecraftVersion}
               </span>
             </div>
-            <span className="grid size-9 shrink-0 place-items-center rounded-full border border-[#c5ff91]/16 bg-[#a8f57a]/8 text-[#cfff9e]">
+            <span className="grid size-9 shrink-0 place-items-center rounded-[var(--radius-small)] border border-border bg-surface text-secondary">
               <ArrowRight size={16} />
             </span>
-            <div className="min-w-0 flex-1 rounded-[15px] border border-[#c5ff91]/18 bg-[#a8f57a]/[0.07] px-3.5 py-3">
-              <span className="block text-[7px] font-bold tracking-[0.12em] text-[#c8fb98]/64">
-                AVAILABLE
-              </span>
-              <strong className="mt-1 block truncate text-[12px] font-semibold text-[#d8ffab]">
+            <div className="min-w-0 flex-1 rounded-[var(--radius-small)] border border-border bg-surface px-3.5 py-3">
+              <span className="meta block">目标版本</span>
+              <strong className="mt-1 block truncate font-code text-[14px] font-semibold text-primary">
                 {info.latestVersionNumber ?? "未知版本"}
               </strong>
-              <span className="mt-1 block text-[8px] text-white/38">
+              <span className="meta mt-1 block">
                 {info.gameVersions.length > 0
                   ? `Minecraft ${info.gameVersions.slice(0, 3).join(" / ")}`
                   : "以目标版本清单为准"}
@@ -1269,15 +1195,15 @@ export function ModpackUpdateDialog({
             </div>
           </div>
 
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-[8px] text-white/38">
+          <div className="meta mt-3 flex flex-wrap items-center gap-2">
             {info.latestVersionType && (
-              <span className="rounded-full border border-white/8 bg-white/[0.035] px-2.5 py-1 font-semibold uppercase text-white/58">
+              <span className="badge">
                 {modpackVersionTypeLabels[info.latestVersionType] ??
                   info.latestVersionType}
               </span>
             )}
             <span>发布于 {formatDate(info.datePublished)}</span>
-            <span className="size-0.5 rounded-full bg-white/20" />
+            <span>·</span>
             <span>目标加载器</span>
             <LoaderBadges
               loaders={
@@ -1286,29 +1212,32 @@ export function ModpackUpdateDialog({
             />
           </div>
 
-          <div className="mt-4 rounded-[19px] border border-[#c5ff91]/16 bg-gradient-to-br from-[#a8f57a]/[0.065] to-[#07120f]/38 p-4">
+          <div className="mt-4 rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
             <div className="flex items-start gap-3">
-              <span className="grid size-10 shrink-0 place-items-center rounded-[14px] border border-[#c5ff91]/18 bg-[#a8f57a]/10 text-[#d5ffa7]">
+              <span className="grid size-10 shrink-0 place-items-center rounded-[var(--radius-medium)] border border-border bg-surface text-secondary">
                 <ShieldCheck size={18} />
               </span>
               <div className="min-w-0">
-                <strong className="block text-[11px] font-semibold text-white/88">
+                <h3 className="section-title">
                   存档与自定义文件保护
-                </strong>
-                <ul className="mt-2 space-y-1.5 text-[9px] leading-5 text-white/48">
+                </h3>
+                <ul className="mt-2 space-y-1.5 text-[13px] leading-5 text-secondary">
                   <li className="flex items-start gap-2">
                     <Check
-                      size={11}
-                      className="mt-1 shrink-0 text-[#cfff9e]"
+                      size={13}
+                      className="mt-1 shrink-0 text-success"
                     />
                     <span>
-                      更新只替换整合包清单中的受管文件；<strong className="font-semibold text-white/72">saves、截图与个人文件会保留</strong>。
+                      只替换整合包清单中的受管文件；
+                      <strong className="font-semibold text-primary">
+                        saves、截图与个人文件会保留
+                      </strong>。
                     </span>
                   </li>
                   <li className="flex items-start gap-2">
                     <Check
-                      size={11}
-                      className="mt-1 shrink-0 text-[#cfff9e]"
+                      size={13}
+                      className="mt-1 shrink-0 text-success"
                     />
                     <span>
                       与目标更新冲突的自定义文件不会静默覆盖，更新前会先写入独立备份目录。
@@ -1316,8 +1245,8 @@ export function ModpackUpdateDialog({
                   </li>
                   <li className="flex items-start gap-2">
                     <Check
-                      size={11}
-                      className="mt-1 shrink-0 text-[#cfff9e]"
+                      size={13}
+                      className="mt-1 shrink-0 text-success"
                     />
                     <span>
                       更新结果会明确报告新增、替换、移除与保留的文件数量，以及备份路径。
@@ -1331,7 +1260,7 @@ export function ModpackUpdateDialog({
           {isRunning && (
             <div
               role="alert"
-              className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3.5 py-3 text-[9px] leading-5 text-[#ffc0b6]"
+              className="mt-3 flex items-start gap-2 rounded-[var(--radius-medium)] border border-warning bg-surface px-3.5 py-3 text-[13px] leading-5 text-warning"
             >
               <ShieldAlert size={14} className="mt-0.5 shrink-0" />
               <span>
@@ -1355,7 +1284,7 @@ export function ModpackUpdateDialog({
           {error && (
             <div
               role="alert"
-              className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3.5 py-2.5 text-[9px] leading-4 text-[#ffc0b6]"
+              className="mt-3 flex items-start gap-2 rounded-[var(--radius-medium)] border border-danger bg-surface px-3.5 py-2.5 text-[13px] leading-5 text-danger"
             >
               <AlertTriangle size={13} className="mt-0.5 shrink-0" />
               <span className="min-w-0 break-words">{error}</span>
@@ -1363,20 +1292,20 @@ export function ModpackUpdateDialog({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-white/[0.07] bg-black/15 px-6 py-4">
+        <div className="modal-footer shrink-0">
           <button
             type="button"
             onClick={onClose}
             disabled={busy}
-            className="h-11 rounded-[15px] border border-white/10 bg-white/[0.035] px-5 text-[10px] font-semibold text-white/64 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-40"
+            className="button button-large"
           >
-            暂不更新
+            取消
           </button>
           <button
             type="button"
             onClick={() => void handleUpdate()}
             disabled={busy || isRunning || !info.latestVersionId}
-            className="flex h-11 min-w-[138px] items-center justify-center gap-2 rounded-[15px] bg-[#b8ff80] px-5 text-[10px] font-bold text-[#0a1b13] shadow-[0_12px_28px_rgba(150,240,110,.16)] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:translate-y-0"
+            className="button button-primary button-large min-w-[138px]"
           >
             {busy ? (
               <LoaderCircle size={14} className="animate-spin" />

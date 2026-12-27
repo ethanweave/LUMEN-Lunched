@@ -6,6 +6,8 @@ import {
   ChevronDown,
   CircleStop,
   Clock3,
+  Copy,
+  FileText,
   FolderOpen,
   Gamepad2,
   LoaderCircle,
@@ -18,15 +20,16 @@ import {
 import {
   isGamePendingStatus,
   isGameTerminalStatus,
+  openGameArtifact,
 } from "../lib/gameApi";
 import { formatMemory } from "../instancePresentation";
 import type {
+  GameArtifactKind,
   GameLaunchSnapshot,
   GameLogEntry,
   GameStatus,
   Instance,
 } from "../types";
-import { LogoMark } from "./Logo";
 
 interface LaunchOverlayProps {
   instance: Instance;
@@ -102,6 +105,22 @@ function formatClock(timestamp: number) {
   }
 }
 
+async function writeClipboard(text: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand("copy");
+  textarea.remove();
+  if (!copied) throw new Error("系统剪贴板不可用");
+}
+
 function stageTitle(status: GameStatus) {
   switch (status) {
     case "validating":
@@ -127,16 +146,6 @@ function stageTitle(status: GameStatus) {
   }
 }
 
-function stageEyebrow(status: GameStatus) {
-  if (status === "running") return "LUMEN RUNTIME · RUNNING";
-  if (status === "stopping") return "LUMEN RUNTIME · STOPPING";
-  if (status === "normal_exit") return "LUMEN RUNTIME · EXITED";
-  if (status === "abnormal_exit") return "LUMEN RUNTIME · CRASHED";
-  if (status === "stopped") return "LUMEN RUNTIME · STOPPED";
-  if (status === "failed") return "LUMEN RUNTIME · FAILED";
-  return "LUMEN RUNTIME · PREPARING";
-}
-
 export function LaunchOverlay({
   instance,
   snapshot,
@@ -159,6 +168,8 @@ export function LaunchOverlay({
   const [clearedJobId, setClearedJobId] = useState<string | null>(null);
   const [clearedThrough, setClearedThrough] = useState(-1);
   const [followLogs, setFollowLogs] = useState(true);
+  const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
+  const [artifactError, setArtifactError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const logConsoleRef = useRef<HTMLDivElement>(null);
 
@@ -178,6 +189,8 @@ export function LaunchOverlay({
       setClearedThrough(-1);
       setClearedJobId(null);
       setFollowLogs(true);
+      setCopiedJobId(null);
+      setArtifactError(null);
     }, 0);
     return () => window.clearTimeout(resetJob);
   }, [snapshot?.jobId]);
@@ -239,25 +252,74 @@ export function LaunchOverlay({
     setClearedThrough(jobLogs[jobLogs.length - 1].sequence);
   }
 
-  const statusTone =
-    status === "failed" || status === "abnormal_exit"
-      ? "border-[#ff9585]/18 bg-[#ff7d6c]/8 text-[#ffc0b6]"
-      : status === "stopped"
-        ? "border-[#ffcd86]/16 bg-[#ffbd75]/7 text-[#ffe0b7]"
-        : "border-[#c8ff96]/15 bg-[#a8f57a]/[0.065] text-[#d4ffa7]";
+  async function copyLogs() {
+    if (jobLogs.length === 0) return;
+    const text = jobLogs
+      .map(
+        (entry) =>
+          `${new Date(entry.timestamp).toISOString()} [${entry.stream}] ${entry.line}`,
+      )
+      .join("\n");
+    try {
+      await writeClipboard(text);
+      setArtifactError(null);
+      setCopiedJobId(snapshot?.jobId ?? null);
+      window.setTimeout(() => setCopiedJobId(null), 1600);
+    } catch (error) {
+      setArtifactError(
+        error instanceof Error ? error.message : "复制日志失败，请稍后重试",
+      );
+    }
+  }
 
+  async function openArtifact(kind: GameArtifactKind) {
+    try {
+      await openGameArtifact(kind);
+      setArtifactError(null);
+    } catch (error) {
+      setArtifactError(
+        typeof error === "string" ? error : "无法打开诊断文件，请稍后重试",
+      );
+    }
+  }
+
+  const isFailure = status === "failed" || status === "abnormal_exit";
+  const isStopped = status === "stopped" || status === "stopping";
+  const statusBorder = isFailure
+    ? "border-danger"
+    : isStopped
+      ? "border-warning"
+      : status === "normal_exit"
+        ? "border-success"
+        : "border-border";
+  const statusText = isFailure
+    ? "text-danger"
+    : isStopped
+      ? "text-warning"
+      : status === "normal_exit"
+        ? "text-success"
+        : "text-primary";
+  const progressTone = isFailure
+    ? "var(--danger)"
+    : isStopped
+      ? "var(--warning)"
+      : status === "normal_exit"
+        ? "var(--success)"
+        : "var(--action-background)";
   const resultSummary =
     status === "normal_exit"
-      ? "Minecraft 进程正常结束，游戏目录与日志已安全收尾。"
+      ? "Minecraft 已正常退出。"
       : status === "abnormal_exit"
-        ? "Minecraft 以非零状态退出，请检查下方日志定位原因。"
+        ? "Minecraft 异常退出，请查看日志。"
         : status === "stopped"
-          ? "游戏进程已按请求终止；本次会话不会继续运行。"
-          : snapshot?.error ?? snapshot?.message ?? "启动未能完成。";
+          ? "游戏进程已停止。"
+          : snapshot?.error ?? snapshot?.message ?? "启动未完成。";
+  const diagnosis = snapshot?.diagnosis ?? null;
 
   return (
     <div
-      className="launch-overlay fixed inset-0 z-[80] grid place-items-center px-5 py-4"
+      className="modal-backdrop launch-overlay"
+      style={{ zIndex: 80 }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="launch-dialog-title"
@@ -267,100 +329,78 @@ export function LaunchOverlay({
         type="button"
         tabIndex={-1}
         aria-label="收起启动窗口"
-        className="absolute inset-0 cursor-default bg-[#020807]/78 backdrop-blur-[12px]"
+        className="absolute inset-0 cursor-default"
         onClick={onClose}
       />
 
-      <div className="launch-dialog-enter relative flex max-h-[calc(100vh-32px)] w-full max-w-[860px] flex-col overflow-hidden rounded-[30px] border border-white/13 bg-[#081410]/96 shadow-[0_42px_140px_rgba(0,0,0,.74),inset_0_1px_0_rgba(255,255,255,.1)] backdrop-blur-[34px]">
-        <div className="relative h-[148px] shrink-0 overflow-hidden">
-          <img
-            src={instance.art}
-            alt=""
-            className="absolute inset-0 size-full scale-[1.04] object-cover"
-          />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#07110e]/94 via-[#07110e]/64 to-[#07110e]/18" />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#081410] via-transparent to-black/42" />
-
-          <button
-            type="button"
-            aria-label="收起启动窗口"
-            onClick={onClose}
-            className="absolute top-5 right-5 z-10 grid size-9 place-items-center rounded-full border border-white/12 bg-black/28 text-white/68 backdrop-blur-xl transition hover:bg-white/12 hover:text-white"
-          >
-            <X size={16} strokeWidth={1.8} />
-          </button>
-
-          <div className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-6 px-6 pb-5">
-            <div className="flex items-center gap-4">
+      <div
+        className="modal-panel launch-dialog-enter flex flex-col"
+        style={{ width: "min(100%, 900px)", maxHeight: "calc(100vh - 32px)" }}
+      >
+        <header className="modal-header shrink-0 items-start">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
               <span
-                className={`relative grid size-[54px] shrink-0 place-items-center rounded-[18px] border bg-[#07100e]/68 shadow-[0_18px_38px_rgba(0,0,0,.35)] backdrop-blur-xl ${
-                  status === "failed" || status === "abnormal_exit"
-                    ? "border-[#ff9585]/24 text-[#ffb0a5]"
-                    : "border-white/12 text-white"
+                className={`status-dot ${
+                  isFailure
+                    ? "status-dot-danger"
+                    : isStopped
+                      ? "status-dot-warning"
+                      : status === "normal_exit"
+                        ? "status-dot-success"
+                        : ""
                 }`}
+              />
+              <h2
+                id="launch-dialog-title"
+                className="text-[23px] leading-tight font-semibold text-primary"
               >
-                {status === "failed" || status === "abnormal_exit" ? (
-                  <AlertTriangle size={24} strokeWidth={1.8} />
-                ) : (
-                  <LogoMark className="size-10" />
-                )}
-                {(isPreparing || status === "running") && (
-                  <span className="absolute -inset-1 -z-10 animate-pulse rounded-[21px] border border-[#b5ff7f]/26" />
-                )}
-              </span>
-              <div>
-                <div className="flex items-center gap-2 text-[9px] font-bold tracking-[0.17em] text-[#c8fb98]/78">
-                  <span
-                    className={`size-1.5 rounded-full ${
-                      status === "failed" || status === "abnormal_exit"
-                        ? "bg-[#ff8f80] shadow-[0_0_10px_#ff8f80]"
-                        : status === "stopped" || status === "stopping"
-                          ? "bg-[#ffd08d] shadow-[0_0_10px_#ffd08d]"
-                          : "bg-[#b8ff7f] shadow-[0_0_10px_#b8ff7f]"
-                    }`}
-                  />
-                  {stageEyebrow(status)}
-                </div>
-                <h2
-                  id="launch-dialog-title"
-                  className="mt-2 text-[24px] leading-tight font-semibold tracking-[-0.03em] text-white"
-                >
-                  {stageTitle(status)}
-                </h2>
-                <p className="mt-1.5 max-w-[520px] truncate text-[10px] text-white/46">
-                  {snapshot?.message ||
-                    `正在连接实例「${instance.name}」的本地运行环境…`}
-                </p>
-              </div>
+                {stageTitle(status)}
+              </h2>
             </div>
-
-            <div className="hidden shrink-0 text-right sm:block">
-              <span className="font-display text-[34px] leading-none font-[650] tracking-[-0.05em] text-white/92">
-                {Math.round(progress)}
-                <small className="ml-0.5 text-[13px] font-semibold text-white/38">%</small>
-              </span>
-              <span className="mt-1.5 block text-[8px] font-bold tracking-[0.12em] text-white/30">
-                MINECRAFT {snapshot?.versionId ?? instance.minecraftVersion}
-              </span>
-            </div>
+            <p className="subtitle truncate" style={{ marginTop: 4 }}>
+              {snapshot?.message || `准备启动「${instance.name}」`}
+            </p>
+            <p className="meta mt-1 truncate">
+              {instance.name} · Minecraft{" "}
+              {snapshot?.versionId ?? instance.minecraftVersion} ·{" "}
+              {formatMemory(instance.memoryMb)}
+            </p>
           </div>
-        </div>
+          <div className="flex shrink-0 items-center gap-3">
+            <div className="text-right">
+              <span className="font-code text-[24px] leading-none font-semibold text-primary">
+                {Math.round(progress)}%
+              </span>
+              <span className="meta mt-1 block">启动进度</span>
+            </div>
+            <button
+              type="button"
+              aria-label="收起启动窗口"
+              onClick={onClose}
+              className="icon-button"
+            >
+              <X size={16} strokeWidth={1.8} />
+            </button>
+          </div>
+        </header>
 
-        <div className="view-scroll min-h-0 flex-1 overflow-y-auto px-6 pt-4 pb-5">
+        <div className="modal-body page-scroll min-h-0 flex-1">
           <div className="flex items-center gap-3">
-            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.075]">
+            <div
+              className="progress flex-1"
+              role="progressbar"
+              aria-label="启动进度"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(progress)}
+            >
               <div
-                className={`launch-progress h-full rounded-full ${
-                  status === "failed" || status === "abnormal_exit"
-                    ? "bg-gradient-to-r from-[#ff8778] to-[#ffbe90]"
-                    : status === "stopped"
-                      ? "bg-gradient-to-r from-[#e2bd78] to-[#ffe3a6]"
-                      : "bg-gradient-to-r from-[#7fdc83] via-[#b7ff7f] to-[#d9ff9e]"
-                }`}
-                style={{ width: `${progress}%` }}
+                className="progress-bar launch-progress"
+                style={{ width: `${progress}%`, background: progressTone }}
               />
             </div>
-            <span className="w-[170px] text-right text-[9px] font-semibold tracking-[0.06em] text-white/42">
+            <span className="meta w-[170px] text-right font-code">
               {snapshot?.pid ? `PID ${snapshot.pid} · ` : ""}
               {formatDuration(durationMs)}
             </span>
@@ -368,28 +408,87 @@ export function LaunchOverlay({
 
           {isTerminal && (
             <div
-              className={`launch-result-enter mt-3 flex items-start gap-3 rounded-[17px] border px-4 py-3 ${statusTone}`}
+              className={`launch-result-enter mt-4 flex flex-wrap items-start gap-3 rounded-[var(--radius-medium)] border bg-surface p-4 ${statusBorder}`}
             >
-              <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-[11px] bg-white/[0.07]">
+              <span
+                className={`mt-0.5 grid size-8 shrink-0 place-items-center rounded-[var(--radius-small)] bg-sunken ${statusText}`}
+              >
                 {status === "normal_exit" ? (
                   <CheckCheck size={16} />
                 ) : status === "stopped" ? (
                   <CircleStop size={15} />
+                ) : isFailure ? (
+                  <AlertTriangle size={16} />
                 ) : (
                   <XCircle size={16} />
                 )}
               </span>
               <div className="min-w-0 flex-1">
-                <strong className="block text-[11px] font-semibold">
-                  {stageTitle(status)}
+                <strong className={`block text-[14px] font-semibold ${statusText}`}>
+                  {diagnosis?.title ?? stageTitle(status)}
                 </strong>
-                <p className="mt-0.5 text-[9px] leading-4 break-words opacity-75">
-                  {resultSummary}
+                <p className="mt-1 text-[13px] leading-5 break-words text-secondary">
+                  {diagnosis?.summary ?? resultSummary}
                 </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {jobLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void copyLogs()}
+                      className="button"
+                      style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+                    >
+                      {copiedJobId === snapshot?.jobId ? (
+                        <Check size={13} />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      {copiedJobId === snapshot?.jobId ? "已复制" : "复制日志"}
+                    </button>
+                  )}
+                  {snapshot?.sessionLogPath && (
+                    <button
+                      type="button"
+                      onClick={() => void openArtifact("log")}
+                      className="button"
+                      style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+                    >
+                      <FileText size={13} />
+                      打开日志
+                    </button>
+                  )}
+                  {diagnosis?.archivePath && (
+                    <button
+                      type="button"
+                      onClick={() => void openArtifact("diagnostic")}
+                      className="button"
+                      style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+                    >
+                      <FolderOpen size={13} />
+                      诊断目录
+                    </button>
+                  )}
+                  {diagnosis?.crashReportPath && (
+                    <button
+                      type="button"
+                      onClick={() => void openArtifact("crash_report")}
+                      className="button button-danger"
+                      style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+                    >
+                      <FileText size={13} />
+                      崩溃报告
+                    </button>
+                  )}
+                </div>
+                {artifactError && (
+                  <p className="field-error">
+                    {artifactError}
+                  </p>
+                )}
               </div>
-              <div className="flex shrink-0 items-center gap-3 text-[9px] opacity-70">
+              <div className="meta flex shrink-0 flex-wrap items-center gap-3 font-code">
                 <span className="flex items-center gap-1">
-                  <Clock3 size={11} />
+                  <Clock3 size={13} />
                   {formatDuration(snapshot?.durationMs ?? null)}
                 </span>
                 <span>退出码 {snapshot?.exitCode ?? "—"}</span>
@@ -398,35 +497,33 @@ export function LaunchOverlay({
           )}
 
           <div className="mt-4 grid gap-4 md:grid-cols-[270px_minmax(0,1fr)]">
-            <div className="grid content-start gap-1.5">
+            <div className="grid content-start gap-2">
               {launchStages.map((stage, index) => {
                 const state = stepState(index);
                 return (
                   <div
                     key={stage.status}
-                    className={`flex items-center gap-3 rounded-[14px] border px-3 py-2 transition duration-300 ${
+                    className={`flex items-center gap-3 rounded-[var(--radius-small)] border px-3 py-2 ${
                       state === "active"
-                        ? "border-white/11 bg-white/[0.055]"
+                        ? "border-border bg-[var(--hover)]"
                         : state === "live"
-                          ? "border-[#c5ff91]/14 bg-[#a8f57a]/[0.045]"
+                          ? "border-success bg-[var(--hover)]"
                           : state === "failed"
-                            ? "border-[#ff9585]/16 bg-[#ff7d6c]/[0.055]"
+                            ? "border-danger bg-[var(--hover)]"
                             : state === "done"
                               ? "border-transparent bg-transparent"
-                              : "border-transparent bg-transparent opacity-34"
+                              : "border-transparent bg-transparent opacity-55"
                     }`}
                   >
                     <span
-                      className={`grid size-7 shrink-0 place-items-center rounded-[10px] ${
+                      className={`grid size-7 shrink-0 place-items-center rounded-[var(--radius-small)] border ${
                         state === "failed"
-                          ? "bg-[#ff7d6c]/12 text-[#ffb2a7]"
-                          : state === "live"
-                            ? "bg-[#b7ff7f]/13 text-[#ceff9d]"
-                            : state === "done"
-                              ? "bg-[#b7ff7f]/13 text-[#ceff9d]"
+                          ? "border-danger bg-surface text-danger"
+                          : state === "live" || state === "done"
+                            ? "border-border bg-surface text-success"
                               : state === "active"
-                                ? "bg-white/[0.07] text-white/82"
-                                : "bg-white/[0.035] text-white/34"
+                              ? "border-border bg-surface text-primary"
+                              : "border-border bg-sunken text-tertiary"
                       }`}
                     >
                       {state === "done" ? (
@@ -434,7 +531,7 @@ export function LaunchOverlay({
                       ) : state === "failed" ? (
                         <X size={14} strokeWidth={2.4} />
                       ) : state === "live" ? (
-                        <Gamepad2 size={14} strokeWidth={2} className="animate-pulse" />
+                        <Gamepad2 size={14} strokeWidth={2} />
                       ) : state === "active" ? (
                         <LoaderCircle size={14} className="animate-spin" />
                       ) : (
@@ -442,14 +539,26 @@ export function LaunchOverlay({
                       )}
                     </span>
                     <span className="min-w-0 flex-1">
-                      <strong className="block truncate text-[10px] font-semibold text-white/82">
+                      <strong className="block truncate text-[13px] font-semibold text-primary">
                         {stage.label}
                       </strong>
-                      <span className="mt-0.5 block truncate text-[8px] text-white/34">
+                      <span className="mt-0.5 block truncate text-xs text-tertiary">
                         {stage.detail}
                       </span>
                     </span>
-                    <span className="text-[7px] font-bold tracking-[0.08em] text-white/28">
+                    <span
+                      className={`shrink-0 text-xs font-medium ${
+                        state === "failed"
+                          ? "text-danger"
+                          : state === "live"
+                            ? "text-success"
+                            : state === "done"
+                              ? "text-success"
+                              : state === "active"
+                                ? "text-secondary"
+                                : "text-tertiary"
+                      }`}
+                    >
                       {state === "done"
                         ? "完成"
                         : state === "live"
@@ -464,31 +573,36 @@ export function LaunchOverlay({
                 );
               })}
 
-              <div className="mt-1 flex items-center justify-between rounded-[13px] border border-white/[0.06] bg-black/16 px-3 py-2 text-[8px] text-white/34">
-                <span>{instance.name}</span>
-                <span>
+              <div className="mt-1 flex min-w-0 items-center justify-between gap-3 rounded-[var(--radius-small)] border border-border bg-sunken px-3 py-2 text-xs text-secondary">
+                <span className="truncate font-medium text-primary">
+                  {instance.name}
+                </span>
+                <span className="shrink-0 font-code">
                   {formatMemory(instance.memoryMb)} · MC {snapshot?.versionId ?? instance.minecraftVersion}
                 </span>
               </div>
             </div>
 
-            <div className="flex min-w-0 flex-col overflow-hidden rounded-[18px] border border-white/9 bg-[#030c09]/76 shadow-[inset_0_1px_0_rgba(255,255,255,.04)]">
-              <div className="flex h-10 shrink-0 items-center justify-between border-b border-white/[0.065] px-3.5">
-                <span className="flex items-center gap-2 text-[8px] font-bold tracking-[0.13em] text-white/46">
-                  <TerminalSquare size={13} className="text-[#c9ff99]" />
-                  LIVE PROCESS LOG
+            <div className="card flex min-w-0 flex-col overflow-hidden">
+              <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
+                <span className="flex items-center gap-2 text-[13px] font-semibold text-primary">
+                  <TerminalSquare size={15} className="text-secondary" />
+                  进程日志
                 </span>
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-[8px] text-white/28">{jobLogs.length} 行</span>
+                  <span className="font-code text-xs text-tertiary">
+                    {jobLogs.length} 行
+                  </span>
                   <button
                     type="button"
                     aria-label="清空当前日志显示"
                     title="仅清空当前显示"
                     disabled={jobLogs.length === 0}
                     onClick={clearVisibleLogs}
-                    className="grid size-7 place-items-center rounded-[9px] border border-white/7 text-white/32 transition hover:bg-white/[0.07] hover:text-white/72 disabled:opacity-25"
+                    className="icon-button"
+                    style={{ width: 32, height: 32 }}
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={14} />
                   </button>
                 </div>
               </div>
@@ -504,16 +618,16 @@ export function LaunchOverlay({
                     target.scrollHeight - target.scrollTop - target.clientHeight < 28;
                   setFollowLogs(nearBottom);
                 }}
-                className="game-log-console view-scroll h-[245px] overflow-y-auto px-3.5 py-3 font-mono text-[9px] leading-[1.65]"
+                className="game-log-console view-scroll h-[280px] overflow-y-auto bg-sunken p-3 font-code text-[12px] leading-[1.7]"
               >
                 {jobLogs.length === 0 ? (
-                  <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-white/25">
-                    <TerminalSquare size={20} strokeWidth={1.4} />
-                    <span className="max-w-[250px] text-[9px] leading-4">
+                  <div className="empty-state h-full gap-2 p-4 text-tertiary">
+                    <TerminalSquare size={22} strokeWidth={1.5} />
+                    <span className="max-w-[280px] text-[12px] leading-5">
                       {isPreparing
-                        ? "后端正在准备运行环境，Java 进程启动后日志会实时显示在这里。"
+                        ? "正在准备运行环境，Java 进程启动后将在此显示日志。"
                         : isTerminal
-                          ? "本次进程没有产生标准输出日志。"
+                          ? "本次进程未产生标准输出日志。"
                           : "等待 Minecraft 输出日志…"}
                     </span>
                   </div>
@@ -523,24 +637,20 @@ export function LaunchOverlay({
                     return (
                       <div
                         key={`${entry.jobId}:${entry.sequence}`}
-                        className={`flex gap-2 whitespace-pre-wrap break-words ${
+                        className={`flex items-start gap-2 whitespace-pre-wrap break-words ${
                           stream === "stderr"
-                            ? "text-[#ffb7ad]"
+                            ? "text-danger"
                             : stream === "launcher"
-                              ? "text-[#c9fb98]"
-                              : "text-[#c8d9cd]"
+                              ? "text-primary"
+                              : "text-secondary"
                         }`}
                       >
-                        <span className="shrink-0 text-white/22">
+                        <span className="shrink-0 text-tertiary">
                           {formatClock(entry.timestamp)}
                         </span>
                         <span
-                          className={`mt-[2px] h-[11px] w-[30px] shrink-0 rounded-[4px] text-center text-[7px] leading-[11px] font-bold tracking-[0.04em] ${
-                            stream === "stderr"
-                              ? "bg-[#ff7d6c]/14 text-[#ffb7ad]"
-                              : stream === "launcher"
-                                ? "bg-[#a8f57a]/12 text-[#d0ffa0]"
-                                : "bg-white/[0.06] text-white/36"
+                          className={`badge shrink-0 font-code ${
+                            stream === "stderr" ? "badge-danger" : ""
                           }`}
                         >
                           {stream === "stderr"
@@ -556,8 +666,8 @@ export function LaunchOverlay({
                 )}
               </div>
 
-              <div className="flex h-8 shrink-0 items-center justify-between border-t border-white/[0.055] px-3.5 text-[8px] text-white/26">
-                <span>日志仅保存在当前会话并自动隐藏认证凭据</span>
+              <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-2 text-xs text-tertiary">
+                <span>会话日志已保存，认证凭据已隐藏</span>
                 {!followLogs && jobLogs.length > 0 && (
                   <button
                     type="button"
@@ -568,67 +678,68 @@ export function LaunchOverlay({
                           logConsoleRef.current.scrollHeight;
                       }
                     }}
-                    className="flex items-center gap-1 text-[#c9fb98] transition hover:text-white"
+                    className="button button-ghost"
+                    style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
                   >
                     跟随最新日志
-                    <ChevronDown size={10} />
+                    <ChevronDown size={12} />
                   </button>
                 )}
               </div>
             </div>
           </div>
+        </div>
 
-          <div className="mt-4 flex items-center justify-between gap-3 border-t border-white/[0.07] pt-4">
-            <div className="flex items-center gap-2 text-[8px] leading-4 text-white/28">
+        <footer className="modal-footer shrink-0">
+          <div className="flex w-full flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2 text-xs leading-5 text-secondary">
               <span
-                className={`size-1.5 shrink-0 rounded-full ${
-                  isTerminal
-                    ? "bg-white/24"
-                    : "bg-[#b8ff7f] shadow-[0_0_8px_#b8ff7f]"
+                className={`status-dot ${
+                  status === "running" || status === "normal_exit"
+                    ? "status-dot-success"
+                    : isFailure
+                      ? "status-dot-danger"
+                      : isStopped
+                        ? "status-dot-warning"
+                        : ""
                 }`}
               />
-              {status === "running"
-                ? "关闭此窗口不会结束游戏进程"
-                : status === "stopping"
-                  ? "等待 Java 进程完成退出收尾…"
-                  : isPreparing
-                    ? "启动过程在 Rust 后台执行，不会阻塞界面"
-                    : "本会话进程已结束，可查看日志或重新启动"}
+              <span>
+                {status === "running"
+                  ? "关闭窗口不会停止游戏进程"
+                  : status === "stopping"
+                    ? "正在等待 Java 进程退出"
+                    : isPreparing
+                      ? "启动在后台执行，可收起窗口"
+                      : "进程已结束，可查看日志或再次启动"}
+              </span>
             </div>
 
             {isTerminal ? (
-              <div className="flex shrink-0 items-center gap-2.5">
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={onOpenInstance}
-                  className="flex h-10 items-center gap-2 rounded-[13px] border border-white/10 bg-white/[0.035] px-4 text-[10px] font-semibold text-white/62 transition hover:bg-white/[0.075] hover:text-white"
+                  className="button"
                 >
-                  <FolderOpen size={13} />
+                  <FolderOpen size={14} />
                   查看实例
                 </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="h-10 rounded-[13px] border border-white/10 bg-white/[0.035] px-4 text-[10px] font-semibold text-white/62 transition hover:bg-white/[0.075] hover:text-white"
-                >
+                <button type="button" onClick={onClose} className="button">
                   返回大厅
                 </button>
                 <button
                   type="button"
                   onClick={onRetry}
-                  className="flex h-10 items-center gap-2 rounded-[13px] bg-[#b8ff80] px-4 text-[10px] font-bold text-[#0a1b13] shadow-[0_10px_26px_rgba(150,240,110,.16)] transition hover:-translate-y-0.5 hover:bg-[#c9ff98]"
+                  className="button button-primary"
                 >
-                  <RotateCcw size={13} />
+                  <RotateCcw size={14} />
                   再次启动
                 </button>
               </div>
             ) : (
-              <div className="flex shrink-0 items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="h-10 rounded-[13px] border border-white/10 bg-white/[0.035] px-4 text-[10px] font-semibold text-white/62 transition hover:bg-white/[0.075] hover:text-white"
-                >
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button type="button" onClick={onClose} className="button">
                   {status === "running" ? "收起窗口" : "后台查看"}
                 </button>
                 {(status === "starting" || status === "running") && (
@@ -636,10 +747,10 @@ export function LaunchOverlay({
                     type="button"
                     onClick={onStop}
                     disabled={!canStop}
-                    className="flex h-10 min-w-[112px] items-center justify-center gap-2 rounded-[13px] border border-[#ff9585]/22 bg-[#ff7d6c]/11 px-4 text-[10px] font-bold text-[#ffc1b8] transition hover:bg-[#ff7d6c]/18 hover:text-white disabled:cursor-wait disabled:opacity-55"
+                    className="button button-danger min-w-[112px]"
                   >
                     {stopPending ? (
-                      <LoaderCircle size={13} className="animate-spin" />
+                      <LoaderCircle size={14} className="animate-spin" />
                     ) : (
                       <CircleStop size={14} />
                     )}
@@ -650,16 +761,16 @@ export function LaunchOverlay({
                   <button
                     type="button"
                     disabled
-                    className="flex h-10 min-w-[112px] items-center justify-center gap-2 rounded-[13px] border border-[#ff9585]/16 bg-[#ff7d6c]/8 px-4 text-[10px] font-bold text-[#ffc1b8]/62"
+                    className="button button-danger min-w-[112px]"
                   >
-                    <LoaderCircle size={13} className="animate-spin" />
+                    <LoaderCircle size={14} className="animate-spin" />
                     正在停止…
                   </button>
                 )}
               </div>
             )}
           </div>
-        </div>
+        </footer>
       </div>
     </div>
   );

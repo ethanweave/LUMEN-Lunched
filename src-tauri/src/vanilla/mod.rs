@@ -3,9 +3,10 @@ pub mod metadata;
 
 use crate::instances::{InstanceManager, ManagedInstance};
 use download::{
-    copy_file_atomic, download_task, extract_archive, fetch_bytes_with_retry, file_matches,
-    join_error, make_client, normalize_sha1, now_millis, safe_join, validate_version_id,
-    write_atomic_json, DownloadControl, DownloadError, FileKind, FileTask, TaskOutcome,
+    copy_file_atomic, download_task, extract_archive_cancellable, fetch_bytes_with_retry,
+    file_matches, join_error, make_client, normalize_sha1, now_millis, safe_join,
+    validate_version_id, write_atomic_json, DownloadControl, DownloadError, FileKind, FileTask,
+    TaskOutcome,
 };
 use futures_util::{stream, StreamExt};
 use metadata::{
@@ -13,7 +14,7 @@ use metadata::{
     TargetPlatform, VanillaManifest,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -385,6 +386,15 @@ impl VanillaManager {
                             }
                             control.stopped.store(true, Ordering::SeqCst);
                         }
+                        Err(DownloadError::TimedOut(message)) => {
+                            let mut slot = failure
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(format!("{}：请求超时（{message}）", task.label));
+                            }
+                            control.stopped.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
             })
@@ -407,7 +417,7 @@ impl VanillaManager {
             "下载完成，正在解压原生库并写入实例目录…",
             99.0,
         );
-        let native_files = materialize_plan(&plan, instance, job_id, cancel_flag.clone()).await?;
+        let native_files = materialize_plan(&plan, job_id, cancel_flag.clone(), true).await?;
         ensure_not_cancelled(&cancel_flag)?;
 
         instances.resolve_instance(&instance.id).map_err(|error| {
@@ -667,16 +677,41 @@ async fn resolve_missing_checksums(
     cancel_flag: &AtomicBool,
     reporter: &Arc<ProgressReporter<'_>>,
 ) -> Result<(), InstallError> {
+    resolve_missing_checksums_with(client, tasks, cancel_flag, |message| {
+        reporter.set_message(message)
+    })
+    .await
+}
+
+async fn resolve_missing_checksums_with<F>(
+    client: &reqwest::Client,
+    tasks: &mut [FileTask],
+    cancel_flag: &AtomicBool,
+    mut on_message: F,
+) -> Result<(), InstallError>
+where
+    F: FnMut(&str) + Send,
+{
     let mut resolved_count = 0_usize;
     for task in tasks.iter_mut() {
         if task.sha1.trim().is_empty() {
-            reporter.set_message(format!("正在获取 {} 的官方 SHA-1…", task.label));
+            if task.url.trim().is_empty() {
+                return Err(InstallError::Failed(format!(
+                    "{} 缺少 SHA-1，且没有可用于补全校验值的下载地址",
+                    task.label
+                )));
+            }
+            on_message(&format!("正在获取 {} 的官方 SHA-1…", task.label));
             let sidecar_url = format!("{}.sha1", task.url);
             let bytes = fetch_bytes_with_retry(client, &sidecar_url, None, cancel_flag)
                 .await
                 .map_err(|error| match error {
                     DownloadError::Cancelled => InstallError::Cancelled,
                     DownloadError::Stopped => InstallError::Cancelled,
+                    DownloadError::TimedOut(message) => InstallError::Failed(format!(
+                        "获取 {} 的 SHA-1 超时：{message}",
+                        task.label
+                    )),
                     DownloadError::Failed(message) => InstallError::Failed(format!(
                         "获取 {} 的 SHA-1 失败：{message}",
                         task.label
@@ -693,20 +728,153 @@ async fn resolve_missing_checksums(
         }
     }
     if resolved_count > 0 {
-        reporter.set_message(format!(
+        on_message(&format!(
             "已通过官方 .sha1 补全 {resolved_count} 个历史库的校验值，准备下载…"
         ));
     }
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchRepairProgress {
+    pub message: String,
+    pub completed: usize,
+    pub total: usize,
+}
+
+type LaunchRepairCallback = Arc<dyn Fn(LaunchRepairProgress) + Send + Sync>;
+
+pub(crate) async fn repair_launch_files(
+    plan: &InstallPlan,
+    job_id: &str,
+    failed_tasks: Vec<FileTask>,
+    materialize_required: bool,
+    cancel_flag: Arc<AtomicBool>,
+    progress: LaunchRepairCallback,
+) -> Result<Option<u64>, String> {
+    let total = failed_tasks.len();
+    if total == 0 && !materialize_required {
+        return Ok(None);
+    }
+    let client = make_client()?;
+    let mut tasks = failed_tasks;
+    if let Some(task) = tasks.iter().find(|task| task.url.trim().is_empty()) {
+        return Err(format!(
+            "离线依赖 {} 缺失或校验失败，且该文件没有下载地址，无法自动修复；请重新安装对应加载器",
+            task.label
+        ));
+    }
+    if !tasks.is_empty() {
+        resolve_missing_checksums_with(&client, &mut tasks, &cancel_flag, |message| {
+            progress(LaunchRepairProgress {
+                message: message.to_string(),
+                completed: 0,
+                total,
+            });
+        })
+        .await
+        .map_err(|error| match error {
+            InstallError::Cancelled => "启动前文件修复已取消".to_string(),
+            InstallError::Failed(message) => message,
+        })?;
+    }
+
+    let control = DownloadControl::new(cancel_flag.clone());
+    let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let counts = Arc::new(Mutex::new((0_usize, 0_usize, 0_usize)));
+    stream::iter(tasks)
+        .for_each_concurrent(Some(CONCURRENCY), |task| {
+            let client = client.clone();
+            let control = control.clone();
+            let failure = failure.clone();
+            let counts = counts.clone();
+            let progress = progress.clone();
+            async move {
+                if control.failure_kind().is_some() {
+                    return;
+                }
+                match download_task(&client, &task, &control).await {
+                    Ok(outcome) => {
+                        let (completed, downloaded, reused) = {
+                            let mut values = counts
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            values.0 += 1;
+                            match outcome {
+                                TaskOutcome::Downloaded { .. } => values.1 += 1,
+                                TaskOutcome::Reused { .. } => values.2 += 1,
+                            }
+                            *values
+                        };
+                        progress(LaunchRepairProgress {
+                            message: format!(
+                                "正在自动修复 Minecraft 依赖与资源 · {completed}/{total}（下载 {downloaded} · 复用 {reused}）"
+                            ),
+                            completed,
+                            total,
+                        });
+                    }
+                    Err(DownloadError::Cancelled) => {
+                        control.cancelled.store(true, Ordering::SeqCst);
+                    }
+                    Err(DownloadError::Stopped) => {}
+                    Err(DownloadError::Failed(message)) => {
+                        let mut slot = failure
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(format!("{}：{message}", task.label));
+                        }
+                        control.stopped.store(true, Ordering::SeqCst);
+                    }
+                    Err(DownloadError::TimedOut(message)) => {
+                        let mut slot = failure
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(format!("{}：请求超时（{message}）", task.label));
+                        }
+                        control.stopped.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        })
+        .await;
+
+    if control.is_cancelled() {
+        return Err("启动前文件修复已取消".to_string());
+    }
+    if let Some(message) = failure
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        return Err(format!("自动修复安装文件失败：{message}"));
+    }
+    ensure_not_cancelled(&cancel_flag).map_err(|_| "启动前文件修复已取消".to_string())?;
+    if materialize_required {
+        progress(LaunchRepairProgress {
+            message: "正在重新写入客户端、原生库与旧版资源…".to_string(),
+            completed: total,
+            total,
+        });
+        let native_files = materialize_plan(plan, job_id, cancel_flag, false)
+            .await
+            .map_err(|error| match error {
+                InstallError::Cancelled => "启动前文件修复已取消".to_string(),
+                InstallError::Failed(message) => message,
+            })?;
+        return Ok(Some(native_files));
+    }
+    Ok(None)
+}
+
 async fn materialize_plan(
     plan: &InstallPlan,
-    instance: &ManagedInstance,
     job_id: &str,
     cancel_flag: Arc<AtomicBool>,
+    write_version_json: bool,
 ) -> Result<u64, InstallError> {
-    let instance_root = PathBuf::from(&instance.instance_directory);
     let version_dir = plan
         .version_json_instance_path
         .parent()
@@ -738,69 +906,34 @@ async fn materialize_plan(
             ));
         }
     }
-    write_atomic_json(&plan.version_json_instance_path, &plan.resolved_json)
-        .map_err(InstallError::Failed)?;
+    if write_version_json {
+        write_atomic_json(&plan.version_json_instance_path, &plan.resolved_json)
+            .map_err(InstallError::Failed)?;
+    }
     ensure_not_cancelled(&cancel_flag)?;
 
     let staging_directory = version_dir.join(format!(".natives.tmp-{job_id}"));
-    if staging_directory.exists() {
-        fs::remove_dir_all(&staging_directory)
-            .map_err(|error| InstallError::Failed(format!("清理原生库临时目录失败：{error}")))?;
-    }
+    remove_path_for_replace(&staging_directory, "清理原生库临时目录")?;
     let archives = plan.native_archives.clone();
     let staging_for_task = staging_directory.clone();
     let cancel_for_extract = cancel_flag.clone();
     let extraction_result = tokio::task::spawn_blocking(move || -> Result<u64, InstallError> {
-        fs::create_dir_all(&staging_for_task)
-            .map_err(|error| InstallError::Failed(format!("创建原生库临时目录失败：{error}")))?;
-        for archive in archives {
-            if cancel_for_extract.load(Ordering::SeqCst) {
-                return Err(InstallError::Cancelled);
-            }
-            if !archive.archive_path.is_file() {
-                return Err(InstallError::Failed(format!(
-                    "原生库文件缺失：{}",
-                    archive.archive_path.display()
-                )));
-            }
-            extract_archive(
-                &archive.archive_path,
-                &staging_for_task,
-                &archive.excludes,
-                false,
-            )
-            .map_err(InstallError::Failed)?;
-        }
-        if cancel_for_extract.load(Ordering::SeqCst) {
-            return Err(InstallError::Cancelled);
-        }
-        count_files(&staging_for_task).map_err(InstallError::Failed)
+        extract_native_archives(&archives, &staging_for_task, &cancel_for_extract)
     })
     .await
     .map_err(|error| InstallError::Failed(join_error(error)))?;
 
-    let native_files = match extraction_result {
-        Ok(count) => count,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging_directory);
-            return Err(error);
-        }
-    };
+    let native_files = extraction_result?;
     ensure_not_cancelled(&cancel_flag)?;
-    if plan.natives_directory.exists() {
-        fs::remove_dir_all(&plan.natives_directory)
-            .map_err(|error| InstallError::Failed(format!("替换原生库目录失败：{error}")))?;
-    }
+    remove_path_for_replace(&plan.natives_directory, "替换原生库目录")?;
     fs::rename(&staging_directory, &plan.natives_directory)
         .map_err(|error| InstallError::Failed(format!("提交原生库目录失败：{error}")))?;
 
     if !plan.resource_copies.is_empty() {
-        let resources_root = instance_root.join("game").join("resources");
         let copies = plan.resource_copies.clone();
         let cancel_for_copy = cancel_flag.clone();
         tokio::task::spawn_blocking(move || -> Result<(), InstallError> {
-            fs::create_dir_all(&resources_root)
-                .map_err(|error| InstallError::Failed(format!("创建旧版资源目录失败：{error}")))?;
+            let mut prepared_roots = HashSet::new();
             for copy in copies {
                 if cancel_for_copy.load(Ordering::SeqCst) {
                     return Err(InstallError::Cancelled);
@@ -811,8 +944,20 @@ async fn materialize_plan(
                         copy.source_path.display()
                     )));
                 }
-                let destination =
-                    safe_join(&resources_root, &copy.logical_name).map_err(InstallError::Failed)?;
+                if prepared_roots.insert(copy.destination_root.clone()) {
+                    if copy.replace_root {
+                        remove_path_for_replace(&copy.destination_root, "清理旧版资源映射目录")?;
+                    }
+                    ensure_directory_for_replace(&copy.destination_root, "创建旧版资源目录")?;
+                    fs::create_dir_all(&copy.destination_root).map_err(|error| {
+                        InstallError::Failed(format!(
+                            "创建旧版资源目录失败（{}）：{error}",
+                            copy.destination_root.display()
+                        ))
+                    })?;
+                }
+                let destination = safe_join(&copy.destination_root, &copy.logical_name)
+                    .map_err(InstallError::Failed)?;
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent).map_err(|error| {
                         InstallError::Failed(format!("创建资源目录失败：{error}"))
@@ -832,6 +977,81 @@ async fn materialize_plan(
     }
     ensure_not_cancelled(&cancel_flag)?;
     Ok(native_files)
+}
+
+fn extract_native_archives(
+    archives: &[metadata::NativeArchive],
+    staging_directory: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64, InstallError> {
+    let result = (|| {
+        fs::create_dir_all(staging_directory)
+            .map_err(|error| InstallError::Failed(format!("创建原生库临时目录失败：{error}")))?;
+        for archive in archives {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(InstallError::Cancelled);
+            }
+            if !archive.archive_path.is_file() {
+                return Err(InstallError::Failed(format!(
+                    "原生库文件缺失：{}",
+                    archive.archive_path.display()
+                )));
+            }
+            extract_archive_cancellable(
+                &archive.archive_path,
+                staging_directory,
+                &archive.excludes,
+                false,
+                Some(cancel),
+            )
+            .map_err(|error| match error {
+                DownloadError::Cancelled | DownloadError::Stopped => InstallError::Cancelled,
+                DownloadError::TimedOut(message) | DownloadError::Failed(message) => {
+                    InstallError::Failed(message)
+                }
+            })?;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(InstallError::Cancelled);
+        }
+        count_files(staging_directory).map_err(InstallError::Failed)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(staging_directory);
+    }
+    result
+}
+
+fn remove_path_for_replace(path: &Path, action: &str) -> Result<(), InstallError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            fs::remove_dir_all(path).map_err(|error| {
+                InstallError::Failed(format!("{action}失败（{}）：{error}", path.display()))
+            })
+        }
+        Ok(_) => fs::remove_file(path).map_err(|error| {
+            InstallError::Failed(format!("{action}失败（{}）：{error}", path.display()))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(InstallError::Failed(format!(
+            "{action}失败（{}）：{error}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_directory_for_replace(path: &Path, action: &str) -> Result<(), InstallError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_dir() => fs::remove_file(path).map_err(|error| {
+            InstallError::Failed(format!("{action}失败（{}）：{error}", path.display()))
+        }),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(InstallError::Failed(format!(
+            "{action}失败（{}）：{error}",
+            path.display()
+        ))),
+    }
 }
 
 fn count_files(root: &Path) -> Result<u64, String> {
@@ -887,4 +1107,31 @@ fn load_installation_state(instance_directory: &str) -> Result<PersistedInstalla
 
 fn path_string(path: &Path) -> String {
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_native_extraction_removes_staging_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-native-staging-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let staging = root.join(".natives.tmp-job");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("partial.dll"), b"partial").unwrap();
+
+        let error = extract_native_archives(&[], &staging, &AtomicBool::new(true))
+            .expect_err("pre-cancelled extraction must stop");
+
+        assert!(matches!(error, InstallError::Cancelled));
+        assert!(
+            !staging.exists(),
+            "cancelled extraction kept its staging directory"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
 }

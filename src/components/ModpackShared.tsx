@@ -123,9 +123,9 @@ export function ModpackIcon({
   if (!source || failed) {
     return (
       <span
-        className={`grid shrink-0 place-items-center bg-gradient-to-br from-[#b7ff7f]/18 to-[#56cda2]/8 text-[#d5ffa7] ${className ?? ""}`}
+        className={`grid shrink-0 place-items-center border border-border bg-sunken text-secondary ${className ?? ""}`}
       >
-        <PackageOpen size={22} strokeWidth={1.65} />
+        <PackageOpen size={22} strokeWidth={1.7} />
       </span>
     );
   }
@@ -154,7 +154,7 @@ export function LoaderBadges({
 
   if (unique.length === 0) {
     return (
-      <span className="rounded-full border border-white/8 bg-black/16 px-2 py-0.5 text-[7px] font-semibold text-white/40">
+      <span className="badge">
         加载器未知
       </span>
     );
@@ -167,11 +167,7 @@ export function LoaderBadges({
         return (
           <span
             key={loader}
-            className={`rounded-full border px-2 py-0.5 text-[7px] font-semibold ${
-              supported
-                ? "border-[#c5ff91]/14 bg-[#a8f57a]/8 text-[#d2ffa2]"
-                : "border-[#ffd08d]/16 bg-[#ffd08d]/7 text-[#ffe0aa]"
-            }`}
+            className={`badge ${supported ? "" : "badge-warning"}`}
           >
             {formatLoaderLabel(loader)}
             {!supported ? " · 不支持" : ""}
@@ -202,46 +198,46 @@ export function OperationProgress({
     <div
       role="status"
       aria-live="polite"
-      className="rounded-[16px] border border-[#c5ff91]/12 bg-black/18 p-3.5"
+      className="rounded-[var(--radius-medium)] border border-border bg-sunken p-3.5"
     >
-      <div className="flex items-center gap-2.5 text-[9px] text-white/62">
+      <div className="flex items-center gap-2.5 text-[13px] text-secondary">
         {progress?.error ? (
-          <AlertTriangle size={14} className="shrink-0 text-[#ffb0a5]" />
+          <AlertTriangle size={14} className="shrink-0 text-danger" />
         ) : busy ? (
           <LoaderCircle
             size={14}
-            className="shrink-0 animate-spin text-[#c9ff99]"
+            className="shrink-0 animate-spin text-secondary"
           />
         ) : (
-          <Check size={14} className="shrink-0 text-[#c9ff99]" />
+          <Check size={14} className="shrink-0 text-success" />
         )}
         <span className="min-w-0 flex-1 truncate">
           {progress?.message ?? fallbackMessage}
         </span>
         {progress && (
-          <span className="font-display text-[8px] text-white/38">
+          <span className="font-code text-[12px] text-tertiary">
             {Math.round(percent)}%
           </span>
         )}
       </div>
-      <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/[0.07]">
+      <div className="progress mt-2.5">
         <div
-          className="h-full rounded-full bg-gradient-to-r from-[#7fdc83] via-[#b7ff7f] to-[#d9ff9e] transition-all duration-300"
+          className="progress-bar"
           style={{ width: `${percent}%` }}
         />
       </div>
       <div className="mt-2 flex items-center justify-between gap-3">
-        <span className="min-w-0 truncate text-[8px] text-white/30">
+        <span className="meta min-w-0 truncate">
           {progress?.stage
             ? `阶段 · ${progress.stage}${progress.total > 0 ? ` · ${progress.current}/${progress.total}` : ""}`
-            : "操作由 Rust 后台执行，关闭窗口不会中断受保护的文件写入"}
+            : "文件操作在后台执行"}
         </span>
         {busy && onCancel && (
           <button
             type="button"
             onClick={onCancel}
             disabled={cancelling}
-            className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[8px] font-semibold text-white/52 transition hover:bg-white/[0.08] hover:text-white disabled:cursor-wait disabled:opacity-45"
+            className="button shrink-0"
           >
             {cancelling ? "正在取消…" : "取消操作"}
           </button>

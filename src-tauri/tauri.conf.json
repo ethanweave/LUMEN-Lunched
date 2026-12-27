@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Lumen Launcher",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "identifier": "com.lumen.launcher",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -19,12 +19,13 @@
         "minWidth": 1100,
         "minHeight": 700,
         "center": true,
+        "visible": false,
         "resizable": true,
         "fullscreen": false,
         "decorations": false,
         "transparent": false,
         "shadow": true,
-        "backgroundColor": "#040A08",
+        "backgroundColor": "#1C1C1E",
         "dragDropEnabled": false
       }
     ],
@@ -36,8 +37,8 @@
     "active": true,
     "targets": "all",
     "category": "Game",
-    "shortDescription": "A modern Minecraft launcher experience",
-    "longDescription": "LUMEN is a modern desktop launcher for Minecraft with persistent instances, official Vanilla downloads, Microsoft account authentication, managed Java runtimes, real game launching, Fabric, Quilt and Forge mod loaders, Modrinth mod management, and Modrinth modpack installation, update, import, and export.",
+    "shortDescription": "Minecraft launcher for Windows",
+    "longDescription": "LUMEN is a Windows desktop launcher for Minecraft with instances, Vanilla downloads, Microsoft account authentication, Java runtimes, game launching, Fabric, Quilt and Forge loaders, and Modrinth mods and modpacks.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

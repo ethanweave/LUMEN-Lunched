@@ -319,29 +319,76 @@ pub struct ResolvedVersion {
     pub raw: Value,
 }
 
-fn merge_library_arrays(parent: &[Value], child: &[Value]) -> Result<Vec<Value>, String> {
-    let mut merged: Vec<Value> = parent.to_vec();
-    let mut positions: HashMap<String, usize> = HashMap::new();
-    for (index, value) in merged.iter().enumerate() {
-        let name = value
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "版本 JSON 的 libraries 项缺少 name".to_string())?;
-        positions.insert(name.to_string(), index);
-    }
+pub(crate) fn merge_library_arrays(
+    parent: &[Value],
+    child: &[Value],
+) -> Result<Vec<Value>, String> {
+    let mut child_groups: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut child_positions: HashMap<String, usize> = HashMap::new();
     for value in child {
         let name = value
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| "版本 JSON 的 libraries 项缺少 name".to_string())?;
-        if let Some(index) = positions.get(name).copied() {
-            merged[index] = value.clone();
+        let key = library_merge_key(name);
+        if let Some(index) = child_positions.get(&key).copied() {
+            child_groups[index].1.push(value.clone());
         } else {
-            positions.insert(name.to_string(), merged.len());
+            child_positions.insert(key.clone(), child_groups.len());
+            child_groups.push((key, vec![value.clone()]));
+        }
+    }
+
+    let mut merged = Vec::with_capacity(parent.len() + child.len());
+    let mut matched = HashSet::new();
+    for value in parent {
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "版本 JSON 的 libraries 项缺少 name".to_string())?;
+        let key = library_merge_key(name);
+        if let Some(index) = child_positions.get(&key).copied() {
+            if matched.insert(key) {
+                merged.extend(child_groups[index].1.iter().cloned());
+            }
+        } else {
             merged.push(value.clone());
         }
     }
+    for (key, group) in child_groups {
+        if !matched.contains(&key) {
+            merged.extend(group);
+        }
+    }
     Ok(merged)
+}
+
+pub(crate) fn library_merge_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (coordinate, extension) = trimmed
+        .split_once('@')
+        .map(|(coordinate, extension)| {
+            let extension = extension.trim();
+            (
+                coordinate,
+                if extension.is_empty() {
+                    "jar"
+                } else {
+                    extension
+                },
+            )
+        })
+        .unwrap_or((trimmed, "jar"));
+    let parts = coordinate.split(':').collect::<Vec<_>>();
+    if parts.len() == 3 || parts.len() == 4 {
+        return format!(
+            "{}:{}:{}@{extension}",
+            parts[0],
+            parts[1],
+            parts.get(3).copied().unwrap_or_default()
+        );
+    }
+    trimmed.to_string()
 }
 
 fn merge_arguments(parent: &Value, child: &Value) -> Value {
@@ -796,6 +843,8 @@ pub struct NativeArchive {
 pub struct ResourceCopy {
     pub logical_name: String,
     pub source_path: PathBuf,
+    pub destination_root: PathBuf,
+    pub replace_root: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -928,21 +977,11 @@ fn resolve_download_info(
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| coordinate.relative_path(classifier));
-            let url = if info.url.trim().is_empty() {
-                let base = if base_url.ends_with('/') {
-                    base_url.to_string()
-                } else {
-                    format!("{base_url}/")
-                };
-                format!("{base}{path}")
-            } else {
-                info.url.clone()
-            };
             DownloadInfo {
                 path: Some(path),
                 sha1: info.sha1.clone(),
                 size: info.size,
-                url,
+                url: info.url.clone(),
             }
         }
         None => maven_fallback_download(coordinate, classifier, base_url),
@@ -994,7 +1033,20 @@ fn classifier_arch_matches(
     {
         return false;
     }
-    if (lower.ends_with("-x86") || lower.contains("-x86-")) && target.arch != "x86" {
+    let is_x86 = lower.ends_with("-x86")
+        || lower.contains("-x86-")
+        || lower.ends_with("-32")
+        || lower.contains("-32-");
+    let is_x64 = lower.ends_with("-x64")
+        || lower.contains("-x64-")
+        || lower.ends_with("-x86_64")
+        || lower.contains("-x86_64-")
+        || lower.ends_with("-amd64")
+        || lower.contains("-amd64-");
+    if is_x86 && target.arch != "x86" {
+        return false;
+    }
+    if is_x64 && target.arch != "x86_64" {
         return false;
     }
     true
@@ -1206,6 +1258,11 @@ pub fn build_install_plan(
                 &coordinate,
                 coordinate.classifier.as_deref(),
             )?;
+        } else if !handled_native && downloads.is_some() && library.natives.is_none() {
+            return Err(format!(
+                "不支持的 Library 下载声明：{}；该条目缺少 artifact 或适用的原生库分类器",
+                library.name
+            ));
         }
     }
 
@@ -1243,7 +1300,20 @@ pub fn build_install_plan(
     }
 
     let mut resource_copies = Vec::new();
-    if asset_index.virtual_assets || asset_index.map_to_resources {
+    let resource_destination = if asset_index.virtual_assets {
+        Some((
+            shared_root
+                .join("assets")
+                .join("virtual")
+                .join(storage_segment(&asset_index_id)),
+            true,
+        ))
+    } else if asset_index.map_to_resources {
+        Some((instance_directory.join("game").join("resources"), false))
+    } else {
+        None
+    };
+    if let Some((destination_root, replace_root)) = resource_destination {
         for (logical_name, object) in &asset_index.objects {
             let hash = normalize_sha1(&object.hash)?;
             resource_copies.push(ResourceCopy {
@@ -1251,6 +1321,8 @@ pub fn build_install_plan(
                     .to_string_lossy()
                     .replace('\\', "/"),
                 source_path: objects_root.join(&hash[..2]).join(hash),
+                destination_root: destination_root.clone(),
+                replace_root,
             });
         }
     }
@@ -1285,9 +1357,9 @@ fn add_library_task(
     coordinate: &MavenCoordinate,
     classifier: Option<&str>,
 ) -> Result<(), String> {
-    if info.url.trim().is_empty() {
+    if info.url.trim().is_empty() && info.sha1.trim().is_empty() {
         return Err(format!(
-            "库 {} 缺少下载地址",
+            "库 {} 既缺少下载地址也缺少 SHA-1，无法安全安装",
             safe_join(Path::new(""), coordinate.relative_path(classifier).as_str())
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| library.name.clone())
@@ -1401,6 +1473,90 @@ mod tests {
     }
 
     #[test]
+    fn inheritance_replaces_same_library_coordinate_ignoring_version() {
+        let parent = vec![
+            serde_json::json!({"name": "g:a:1"}),
+            serde_json::json!({"name": "g:a:1:natives-windows"}),
+            serde_json::json!({"name": "g:a:1@zip"}),
+            serde_json::json!({"name": "g:keep:1"}),
+        ];
+        let child = vec![
+            serde_json::json!({"name": "g:a:2"}),
+            serde_json::json!({"name": "g:a:2:natives-windows"}),
+            serde_json::json!({"name": "g:a:2@zip"}),
+        ];
+        let merged = merge_library_arrays(&parent, &child).unwrap();
+        let names = merged
+            .iter()
+            .map(|value| value["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["g:a:2", "g:a:2:natives-windows", "g:a:2@zip", "g:keep:1"]
+        );
+    }
+
+    #[test]
+    fn inheritance_preserves_parent_libraries_with_complementary_os_rules() {
+        let parent = vec![
+            serde_json::json!({
+                "name": "org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209",
+                "rules": [{"action": "allow"}, {"action": "disallow", "os": {"name": "osx"}}]
+            }),
+            serde_json::json!({
+                "name": "org.lwjgl.lwjgl:lwjgl:2.9.2-nightly-20140822",
+                "rules": [{"action": "allow", "os": {"name": "osx"}}]
+            }),
+        ];
+        let child = vec![serde_json::json!({"name": "net.fabricmc:fabric-loader:0.16.7"})];
+
+        let merged = merge_library_arrays(&parent, &child).unwrap();
+        let names = merged
+            .iter()
+            .map(|value| value["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209",
+                "org.lwjgl.lwjgl:lwjgl:2.9.2-nightly-20140822",
+                "net.fabricmc:fabric-loader:0.16.7",
+            ]
+        );
+    }
+
+    #[test]
+    fn child_library_group_replaces_all_parent_variants_for_the_same_coordinate() {
+        let parent = vec![
+            serde_json::json!({
+                "name": "g:a:1",
+                "rules": [{"action": "allow", "os": {"name": "windows"}}]
+            }),
+            serde_json::json!({
+                "name": "g:a:1",
+                "rules": [{"action": "allow", "os": {"name": "osx"}}]
+            }),
+        ];
+        let child = vec![
+            serde_json::json!({
+                "name": "g:a:2",
+                "rules": [{"action": "allow", "os": {"name": "windows"}}]
+            }),
+            serde_json::json!({
+                "name": "g:a:2",
+                "rules": [{"action": "allow", "os": {"name": "osx"}}]
+            }),
+        ];
+
+        let merged = merge_library_arrays(&parent, &child).unwrap();
+        let names = merged
+            .iter()
+            .map(|value| value["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["g:a:2", "g:a:2"]);
+    }
+
+    #[test]
     fn modern_native_libraries_filter_arm64_on_windows_x64() {
         let libraries: Vec<Library> = serde_json::from_value(serde_json::json!([
             {
@@ -1416,6 +1572,16 @@ mod tests {
                 "name": "org.lwjgl:lwjgl:3.3.3:natives-windows-arm64",
                 "rules": [{"action": "allow", "os": {"name": "windows"}}],
                 "downloads": {"artifact": {"path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows-arm64.jar", "sha1": "3".repeat(40), "size": 30, "url": "https://example/arm.jar"}}
+            },
+            {
+                "name": "org.lwjgl:lwjgl:3.3.3:natives-windows-32",
+                "rules": [{"action": "allow", "os": {"name": "windows"}}],
+                "downloads": {"artifact": {"path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows-32.jar", "sha1": "5".repeat(40), "size": 32, "url": "https://example/win32.jar"}}
+            },
+            {
+                "name": "org.lwjgl:lwjgl:3.3.3:natives-windows-x86_64",
+                "rules": [{"action": "allow", "os": {"name": "windows"}}],
+                "downloads": {"artifact": {"path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows-x86_64.jar", "sha1": "6".repeat(40), "size": 64, "url": "https://example/win64.jar"}}
             }
         ]))
         .unwrap();
@@ -1455,13 +1621,83 @@ mod tests {
             &windows_x64(),
         )
         .unwrap();
-        assert_eq!(plan.native_archives.len(), 1);
-        assert!(plan.native_archives[0]
+        assert_eq!(plan.native_archives.len(), 2);
+        assert!(plan.native_archives.iter().any(|archive| archive
             .archive_path
-            .ends_with("lwjgl-3.3.3-natives-windows.jar"));
-        assert_eq!(plan.libraries_total(), 2);
+            .ends_with("lwjgl-3.3.3-natives-windows.jar")));
+        assert!(plan.native_archives.iter().any(|archive| archive
+            .archive_path
+            .ends_with("lwjgl-3.3.3-natives-windows-x86_64.jar")));
+        assert!(plan
+            .native_archives
+            .iter()
+            .all(|archive| !archive.archive_path.to_string_lossy().contains("arm64")));
+        assert!(plan.native_archives.iter().all(|archive| !archive
+            .archive_path
+            .to_string_lossy()
+            .contains("windows-32")));
+        assert_eq!(plan.libraries_total(), 3);
         assert_eq!(plan.client_total(), 1);
         assert_eq!(plan.assets_total(), 0);
+    }
+
+    #[test]
+    fn unsupported_library_download_declaration_is_rejected() {
+        let libraries: Vec<Library> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "example:unsupported:1",
+                "downloads": {
+                    "classifiers": {
+                        "special": {
+                            "path": "example/unsupported/1/unsupported-1-special.jar",
+                            "sha1": "5".repeat(40),
+                            "size": 50,
+                            "url": "https://example/unsupported.jar"
+                        }
+                    }
+                }
+            }
+        ]))
+        .unwrap();
+        let resolved = ResolvedVersion {
+            id: "1.21.1".to_string(),
+            version_type: "release".to_string(),
+            main_class: Some("example.Main".to_string()),
+            assets: Some("17".to_string()),
+            asset_index: Some(AssetIndexRef {
+                id: "17".to_string(),
+                sha1: "0".repeat(40),
+                size: 1,
+                total_size: 1,
+                url: "https://example/assets.json".to_string(),
+            }),
+            client: Some(DownloadInfo {
+                path: None,
+                sha1: "4".repeat(40),
+                size: 40,
+                url: "https://example/client.jar".to_string(),
+            }),
+            libraries,
+            raw: Value::Object(Map::new()),
+        };
+        let assets = AssetIndexInfo {
+            id: "17".to_string(),
+            path: PathBuf::from("indexes/17.json"),
+            objects: BTreeMap::new(),
+            virtual_assets: false,
+            map_to_resources: false,
+        };
+        let error = build_install_plan(
+            &resolved,
+            &assets,
+            Path::new("shared"),
+            Path::new("instance"),
+            &windows_x64(),
+        )
+        .err()
+        .expect("unsupported library must not be silently ignored");
+        assert!(error.contains("example:unsupported:1"), "{error}");
+        assert!(error.contains("不支持的 Library"), "{error}");
     }
 
     #[test]
@@ -1529,6 +1765,60 @@ mod tests {
         assert_eq!(plan.resource_copies.len(), 1);
         assert_eq!(plan.resource_copies[0].logical_name, "sound/test.ogg");
         assert_eq!(plan.assets_total(), 1);
+    }
+
+    #[test]
+    fn virtual_assets_are_planned_in_the_shared_index_directory() {
+        let resolved = ResolvedVersion {
+            id: "1.6.4".to_string(),
+            version_type: "release".to_string(),
+            main_class: Some("net.minecraft.client.main.Main".to_string()),
+            assets: Some("legacy".to_string()),
+            asset_index: Some(AssetIndexRef {
+                id: "legacy".to_string(),
+                sha1: "0".repeat(40),
+                size: 1,
+                total_size: 1,
+                url: "https://example/index.json".to_string(),
+            }),
+            client: Some(DownloadInfo {
+                path: None,
+                sha1: "4".repeat(40),
+                size: 40,
+                url: "https://example/client.jar".to_string(),
+            }),
+            libraries: Vec::new(),
+            raw: Value::Object(Map::new()),
+        };
+        let assets = AssetIndexInfo {
+            id: "legacy".to_string(),
+            path: PathBuf::from("indexes/legacy.json"),
+            objects: BTreeMap::from([(
+                "sound/test.ogg".to_string(),
+                AssetObject {
+                    hash: "7".repeat(40),
+                    size: 70,
+                },
+            )]),
+            virtual_assets: true,
+            map_to_resources: false,
+        };
+        let shared = Path::new("shared");
+        let plan = build_install_plan(
+            &resolved,
+            &assets,
+            shared,
+            Path::new("instance"),
+            &windows_x64(),
+        )
+        .unwrap();
+        assert_eq!(plan.resource_copies.len(), 1);
+        assert_eq!(
+            plan.resource_copies[0].destination_root,
+            shared.join("assets").join("virtual").join("legacy")
+        );
+        assert!(plan.resource_copies[0].replace_root);
+        assert_eq!(plan.resource_copies[0].logical_name, "sound/test.ogg");
     }
 
     #[test]

@@ -2688,6 +2688,7 @@ async fn download_version_archive(
         Err(DownloadError::Cancelled | DownloadError::Stopped) => {
             return Err("整合包操作已取消".to_string())
         }
+        Err(DownloadError::TimedOut(error)) => return Err(format!("下载整合包归档超时：{error}")),
         Err(DownloadError::Failed(error)) => return Err(format!("下载整合包归档失败：{error}")),
     }
     verify_file_hashes(&destination, &file.sha1, &file.sha512, file.size)
@@ -2755,6 +2756,7 @@ async fn download_manifest_files(
                     DownloadError::Cancelled | DownloadError::Stopped => {
                         Err("整合包操作已取消".to_string())
                     }
+                    DownloadError::TimedOut(error) => Err(error),
                     DownloadError::Failed(error) => Err(error),
                 };
             }
@@ -2773,6 +2775,7 @@ async fn download_manifest_files(
                         DownloadError::Cancelled | DownloadError::Stopped => {
                             Err("整合包操作已取消".to_string())
                         }
+                        DownloadError::TimedOut(error) => Err(error),
                         DownloadError::Failed(error) => Err(error),
                     };
                 }
@@ -2797,6 +2800,9 @@ async fn download_manifest_files(
                     }
                     Err(DownloadError::Cancelled | DownloadError::Stopped) => {
                         return Err("整合包操作已取消".to_string())
+                    }
+                    Err(DownloadError::TimedOut(error)) => {
+                        last_error = format!("请求超时：{error}");
                     }
                     Err(DownloadError::Failed(error)) => {
                         last_error = error;
@@ -3398,7 +3404,7 @@ async fn bootstrap_instance(
     minecraft_version: &str,
     loader: &str,
     loader_version: &str,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     reporter: &mut ProgressReporter<'_>,
 ) -> Result<(), String> {
     if cancel.load(Ordering::SeqCst) {
@@ -3427,13 +3433,14 @@ async fn bootstrap_instance(
         );
         if loader == "forge" {
             forge
-                .install(
+                .install_with_cancel(
                     app,
                     instances,
                     vanilla,
                     java,
                     instance_id,
                     Some(loader_version),
+                    cancel.clone(),
                 )
                 .await?;
         } else {
@@ -3571,7 +3578,7 @@ async fn install_parsed_pack(
             &minecraft_version,
             &loader,
             &loader_version,
-            cancel.as_ref(),
+            &cancel,
             reporter,
         )
         .await?;
@@ -4440,13 +4447,6 @@ async fn apply_update_plan(
     Ok(applied)
 }
 
-fn game_status_is_active(status: &str) -> bool {
-    matches!(
-        status,
-        "validating" | "preparing_java" | "preparing" | "starting" | "running" | "stopping"
-    )
-}
-
 impl ModpackManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn update_modpack(
@@ -4462,16 +4462,10 @@ impl ModpackManager {
         target_version_id: Option<&str>,
     ) -> Result<ModpackUpdateResult, String> {
         let _operation_lock = self.operation_lock.lock().await;
+        let _game_operation = game.reserve_instance_operation(instance_id, "更新整合包")?;
         let instance = instances.resolve_instance(instance_id)?;
         let old_state = load_persisted_state(&instance)?
             .ok_or_else(|| "该实例不是由整合包管理的实例，无法更新".to_string())?;
-        if game
-            .snapshot()
-            .as_ref()
-            .is_some_and(|snapshot| game_status_is_active(&snapshot.status))
-        {
-            return Err("Minecraft 游戏正在运行，停止游戏后才能更新整合包".to_string());
-        }
 
         let operation = self.begin_operation()?;
         let mut reporter = ProgressReporter::new(
@@ -4646,13 +4640,14 @@ impl ModpackManager {
                 );
                 let loader_result = if target_loader == "forge" {
                     forge
-                        .install(
+                        .install_with_cancel(
                             app,
                             instances,
                             vanilla,
                             java,
                             instance_id,
                             Some(&target_loader_version),
+                            operation.cancel.clone(),
                         )
                         .await
                 } else {
@@ -5476,10 +5471,12 @@ impl ModpackManager {
         &self,
         app: Option<&AppHandle>,
         instances: &InstanceManager,
+        game: &GameManager,
         instance_id: &str,
         destination_path: &str,
     ) -> Result<ModpackExportResult, String> {
         let _operation_lock = self.operation_lock.lock().await;
+        let _game_operation = game.reserve_instance_operation(instance_id, "导出整合包")?;
         let instance = instances.resolve_instance(instance_id)?;
         let state = load_persisted_state(&instance)?;
         let title = state

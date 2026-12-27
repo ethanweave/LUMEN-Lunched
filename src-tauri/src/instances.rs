@@ -1,8 +1,8 @@
+use crate::vanilla::download::write_atomic_json;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,15 +11,12 @@ const INSTANCES_DIR: &str = "instances";
 const STATE_FILE: &str = "launcher-state.json";
 const CONFIG_FILE: &str = "instance.json";
 const GAME_DIR_NAME: &str = "game";
-const DEFAULT_MEMORY_MB: u32 = 4096;
 const MIN_MEMORY_MB: u32 = 1024;
 const MAX_MEMORY_MB: u32 = 32768;
 const MAX_NAME_CHARS: usize = 48;
 const MAX_VERSION_CHARS: usize = 64;
 const MAX_JAVA_PATH_CHARS: usize = 1024;
 const DEFAULT_MOD_LOADER: &str = "vanilla";
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +53,14 @@ pub struct ManagedInstance {
 pub struct LauncherState {
     pub instances: Vec<ManagedInstance>,
     pub selected_instance_id: Option<String>,
+    pub load_issues: Vec<InstanceLoadIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceLoadIssue {
+    pub path: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,7 +268,7 @@ impl InstanceManager {
     fn load_state_locked(&self) -> Result<LauncherState, String> {
         self.ensure_initialized()?;
 
-        let instances = self.load_instances()?;
+        let (instances, load_issues) = self.load_instances()?;
         let persisted = self.read_state()?;
         let selected_is_valid = persisted
             .selected_instance_id
@@ -286,6 +291,7 @@ impl InstanceManager {
         Ok(LauncherState {
             instances,
             selected_instance_id,
+            load_issues,
         })
     }
 
@@ -302,69 +308,9 @@ impl InstanceManager {
             return Ok(());
         }
 
-        let has_entries = fs::read_dir(&instances_dir)
-            .map_err(|error| format!("读取实例目录 {} 失败：{error}", instances_dir.display()))?
-            .next()
-            .is_some();
-
-        if has_entries {
-            return self.write_state_locked(None);
-        }
-
-        self.seed_default_instances()?;
-        self.write_state_locked(Some("twilight-vale"))
-    }
-
-    fn seed_default_instances(&self) -> Result<(), String> {
-        let now = now_millis()?;
-        let seeds = [
-            (
-                "twilight-vale",
-                "暮光山谷",
-                "1.21.1",
-                now.saturating_sub(4000),
-                now,
-            ),
-            (
-                "frostspine",
-                "霜脊雪原",
-                "1.21.4",
-                now.saturating_sub(3000),
-                now.saturating_sub(1000),
-            ),
-            (
-                "emberlands",
-                "赤岩原野",
-                "1.20.6",
-                now.saturating_sub(2000),
-                now.saturating_sub(2000),
-            ),
-        ];
-
-        let mut created_directories = Vec::new();
-        for (id, name, version, created_at, updated_at) in seeds {
-            let config = InstanceConfig {
-                schema_version: SCHEMA_VERSION,
-                id: id.to_string(),
-                name: name.to_string(),
-                minecraft_version: version.to_string(),
-                memory_mb: DEFAULT_MEMORY_MB,
-                java_path: String::new(),
-                mod_loader: DEFAULT_MOD_LOADER.to_string(),
-                mod_loader_version: String::new(),
-                game_directory: GAME_DIR_NAME.to_string(),
-                created_at,
-                updated_at,
-            };
-            if let Err(error) = self.materialize_instance(&config) {
-                for directory in created_directories {
-                    let _ = fs::remove_dir_all(directory);
-                }
-                return Err(error);
-            }
-            created_directories.push(self.instance_directory(id));
-        }
-        Ok(())
+        // Existing instance directories are discovered by load_instances.
+        // A fresh library starts empty instead of synthesizing demo instances.
+        self.write_state_locked(None)
     }
 
     fn materialize_instance(&self, config: &InstanceConfig) -> Result<(), String> {
@@ -379,23 +325,41 @@ impl InstanceManager {
             fs::create_dir_all(&directory)
                 .map_err(|error| format!("创建实例目录 {} 失败：{error}", directory.display()))?;
         }
-        write_json_atomic(&instance_dir.join(CONFIG_FILE), config)
+        write_atomic_json(&instance_dir.join(CONFIG_FILE), config)
     }
 
-    fn load_instances(&self) -> Result<Vec<ManagedInstance>, String> {
+    fn load_instances(&self) -> Result<(Vec<ManagedInstance>, Vec<InstanceLoadIssue>), String> {
         let instances_dir = self.instances_root();
         let entries = fs::read_dir(&instances_dir)
             .map_err(|error| format!("读取实例目录 {} 失败：{error}", instances_dir.display()))?;
         let mut instances = Vec::new();
+        let mut load_issues = Vec::new();
         let mut seen_names = HashSet::new();
 
         for entry in entries {
-            let entry = entry.map_err(|error| {
-                format!("遍历实例目录 {} 失败：{error}", instances_dir.display())
-            })?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    load_issues.push(InstanceLoadIssue {
+                        path: instances_dir.display().to_string(),
+                        error: format!("读取实例目录项失败：{error}"),
+                    });
+                    continue;
+                }
+            };
             let file_type = entry
                 .file_type()
-                .map_err(|error| format!("读取目录项 {} 失败：{error}", entry.path().display()))?;
+                .map_err(|error| format!("读取目录项 {} 失败：{error}", entry.path().display()));
+            let file_type = match file_type {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    load_issues.push(InstanceLoadIssue {
+                        path: entry.path().display().to_string(),
+                        error,
+                    });
+                    continue;
+                }
+            };
             if !file_type.is_dir() {
                 continue;
             }
@@ -406,28 +370,53 @@ impl InstanceManager {
             }
 
             let dir_id = entry.file_name().to_string_lossy().to_string();
-            let config = read_instance_config_at(&config_path)?;
-            validate_loaded_config(&config, &dir_id)?;
-
-            let normalized_name = config.name.to_lowercase();
-            if !seen_names.insert(normalized_name) {
-                return Err(format!(
-                    "实例配置名称重复：{}（{}）",
-                    config.name,
-                    config_path.display()
-                ));
+            let config = match read_instance_config_at(&config_path) {
+                Ok(config) => config,
+                Err(error) => {
+                    load_issues.push(InstanceLoadIssue {
+                        path: config_path.display().to_string(),
+                        error,
+                    });
+                    continue;
+                }
+            };
+            if let Err(error) = validate_loaded_config(&config, &dir_id) {
+                load_issues.push(InstanceLoadIssue {
+                    path: config_path.display().to_string(),
+                    error,
+                });
+                continue;
             }
 
             let game_dir = entry.path().join(GAME_DIR_NAME);
-            for directory in [
-                game_dir.clone(),
-                game_dir.join("saves"),
-                game_dir.join("mods"),
-                game_dir.join("config"),
-            ] {
-                fs::create_dir_all(&directory).map_err(|error| {
-                    format!("修复实例目录 {} 失败：{error}", directory.display())
-                })?;
+            let repair_result = (|| -> Result<(), String> {
+                for directory in [
+                    game_dir.clone(),
+                    game_dir.join("saves"),
+                    game_dir.join("mods"),
+                    game_dir.join("config"),
+                ] {
+                    fs::create_dir_all(&directory).map_err(|error| {
+                        format!("修复实例目录 {} 失败：{error}", directory.display())
+                    })?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = repair_result {
+                load_issues.push(InstanceLoadIssue {
+                    path: entry.path().display().to_string(),
+                    error,
+                });
+                continue;
+            }
+
+            let normalized_name = config.name.to_lowercase();
+            if !seen_names.insert(normalized_name) {
+                load_issues.push(InstanceLoadIssue {
+                    path: config_path.display().to_string(),
+                    error: format!("实例配置名称重复：{}", config.name),
+                });
+                continue;
             }
 
             instances.push(ManagedInstance {
@@ -453,7 +442,7 @@ impl InstanceManager {
                 .then_with(|| right.created_at.cmp(&left.created_at))
                 .then_with(|| left.id.cmp(&right.id))
         });
-        Ok(instances)
+        Ok((instances, load_issues))
     }
 
     fn read_instance_config(&self, id: &str) -> Result<InstanceConfig, String> {
@@ -478,7 +467,7 @@ impl InstanceManager {
             fs::create_dir_all(&directory)
                 .map_err(|error| format!("写入实例目录 {} 失败：{error}", directory.display()))?;
         }
-        write_json_atomic(&instance_dir.join(CONFIG_FILE), config)
+        write_atomic_json(&instance_dir.join(CONFIG_FILE), config)
     }
 
     fn read_state(&self) -> Result<PersistedState, String> {
@@ -504,7 +493,7 @@ impl InstanceManager {
             schema_version: SCHEMA_VERSION,
             selected_instance_id: selected_instance_id.map(str::to_string),
         };
-        write_json_atomic(&self.state_path(), &state)
+        write_atomic_json(&self.state_path(), &state)
     }
 
     fn generate_instance_id(&self, timestamp: u64) -> Result<String, String> {
@@ -696,46 +685,6 @@ fn read_instance_config_at(config_path: &Path) -> Result<InstanceConfig, String>
         .map_err(|error| format!("实例配置损坏（{}）：{error}", config_path.display()))
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("无法写入无效路径 {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("创建目录 {} 失败：{error}", parent.display()))?;
-
-    let mut bytes =
-        serde_json::to_vec_pretty(value).map_err(|error| format!("序列化配置失败：{error}"))?;
-    bytes.push(b'\n');
-
-    let temp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("data.json");
-    let temp_path = parent.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        temp_id
-    ));
-
-    if let Err(error) = fs::write(&temp_path, bytes) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("写入 {} 失败：{error}", path.display()));
-    }
-
-    if path.exists() {
-        if let Err(error) = fs::remove_file(path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(format!("更新 {} 失败：{error}", path.display()));
-        }
-    }
-    if let Err(error) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("保存 {} 失败：{error}", path.display()));
-    }
-    Ok(())
-}
-
 fn instance_not_found(id: &str) -> String {
     format!("实例「{id}」不存在或已被删除")
 }
@@ -805,49 +754,20 @@ mod tests {
     }
 
     #[test]
-    fn initializes_seed_instances_with_independent_storage() {
-        let root = TestRoot::new("seeds");
+    fn initializes_with_an_empty_instance_library() {
+        let root = TestRoot::new("empty");
         let manager = root.manager();
         let state = manager.launcher_state().expect("state");
 
-        assert_eq!(state.instances.len(), 3);
-        let ids: Vec<&str> = state
-            .instances
-            .iter()
-            .map(|instance| instance.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["twilight-vale", "frostspine", "emberlands"]);
-        assert_eq!(state.selected_instance_id.as_deref(), Some("twilight-vale"));
-
-        let versions = ["1.21.1", "1.21.4", "1.20.6"];
-        for (instance, expected_version) in state.instances.iter().zip(versions) {
-            assert_eq!(instance.minecraft_version, expected_version);
-            assert_eq!(instance.memory_mb, DEFAULT_MEMORY_MB);
-            assert!(instance.java_path.is_empty());
-            assert!(Path::new(&instance.game_directory).is_dir());
-            assert!(Path::new(&instance.game_directory).join("saves").is_dir());
-            assert!(Path::new(&instance.instance_directory).is_dir());
-            assert!(Path::new(&instance.config_path).is_file());
-            assert_ne!(
-                Path::new(&instance.game_directory),
-                root.path.join("instances").join("game")
-            );
-
-            let raw: Value = serde_json::from_str(
-                &fs::read_to_string(&instance.config_path).expect("read config"),
-            )
-            .expect("valid config json");
-            assert_eq!(raw["schemaVersion"], 1);
-            assert_eq!(raw["id"], instance.id);
-            assert_eq!(raw["gameDirectory"], "game");
-            assert_eq!(raw["memoryMb"], DEFAULT_MEMORY_MB);
-        }
+        assert!(state.instances.is_empty());
+        assert_eq!(state.selected_instance_id, None);
+        assert!(root.path.join(INSTANCES_DIR).is_dir());
 
         let state_raw: Value = serde_json::from_str(
             &fs::read_to_string(root.path.join(STATE_FILE)).expect("read state"),
         )
         .expect("valid state json");
-        assert_eq!(state_raw["selectedInstanceId"], "twilight-vale");
+        assert!(state_raw["selectedInstanceId"].is_null());
         assert_eq!(state_raw["schemaVersion"], 1);
     }
 
@@ -864,7 +784,7 @@ mod tests {
             (state, created_id)
         };
 
-        assert_eq!(state.instances.len(), 4);
+        assert_eq!(state.instances.len(), 1);
         let created = &state.instances[0];
         assert_eq!(created.name, "正式生存");
         assert_eq!(created.minecraft_version, "1.21.4");
@@ -890,7 +810,7 @@ mod tests {
 
         let restarted = root.manager();
         let restored = restarted.launcher_state().expect("restored state");
-        assert_eq!(restored.instances.len(), 4);
+        assert_eq!(restored.instances.len(), 1);
         assert_eq!(
             restored.selected_instance_id.as_deref(),
             Some(created_id.as_str())
@@ -904,11 +824,19 @@ mod tests {
         assert_eq!(restored_created.memory_mb, 6144);
         assert_eq!(restored_created.minecraft_version, "1.21.4");
 
+        let second = restarted
+            .create_instance(create_input("对照实例"))
+            .expect("create second instance");
+        let second_id = second.instances[0].id.clone();
+        assert_ne!(second_id, created_id);
         restarted
-            .select_instance("frostspine".to_string())
-            .expect("select frostspine");
+            .select_instance(created_id.clone())
+            .expect("select first instance");
         let switched = root.manager().launcher_state().expect("state after switch");
-        assert_eq!(switched.selected_instance_id.as_deref(), Some("frostspine"));
+        assert_eq!(
+            switched.selected_instance_id.as_deref(),
+            Some(created_id.as_str())
+        );
     }
 
     #[test]
@@ -916,10 +844,26 @@ mod tests {
         let root = TestRoot::new("update");
         let manager = root.manager();
         manager.launcher_state().expect("initial state");
+        manager
+            .create_instance(create_input("基础实例"))
+            .expect("create existing instance");
+        let target_id = manager
+            .create_instance(InstanceInput {
+                name: "待更新实例".to_string(),
+                minecraft_version: "1.20.1".to_string(),
+                memory_mb: 4096,
+                java_path: String::new(),
+                mod_loader: "vanilla".to_string(),
+                mod_loader_version: String::new(),
+            })
+            .expect("create target instance")
+            .instances[0]
+            .id
+            .clone();
 
         let updated = manager
             .update_instance(
-                "frostspine".to_string(),
+                target_id.clone(),
                 InstanceInput {
                     name: "极光远行".to_string(),
                     minecraft_version: "1.21.5".to_string(),
@@ -933,7 +877,7 @@ mod tests {
         let frost = updated
             .instances
             .iter()
-            .find(|instance| instance.id == "frostspine")
+            .find(|instance| instance.id == target_id)
             .expect("updated instance");
         assert_eq!(frost.name, "极光远行");
         assert_eq!(frost.minecraft_version, "1.21.5");
@@ -941,12 +885,12 @@ mod tests {
         assert_eq!(frost.java_path, r"D:\Java\java.exe");
 
         let renamed = manager
-            .rename_instance("frostspine".to_string(), "极光档案".to_string())
+            .rename_instance(target_id.clone(), "极光档案".to_string())
             .expect("rename instance");
         let frost = renamed
             .instances
             .iter()
-            .find(|instance| instance.id == "frostspine")
+            .find(|instance| instance.id == target_id)
             .expect("renamed instance");
         assert_eq!(frost.name, "极光档案");
         assert_eq!(frost.minecraft_version, "1.21.5");
@@ -954,7 +898,7 @@ mod tests {
         assert_eq!(frost.java_path, r"D:\Java\java.exe");
 
         let duplicate = manager
-            .rename_instance("frostspine".to_string(), "暮光山谷".to_string())
+            .rename_instance(target_id.clone(), "基础实例".to_string())
             .expect_err("duplicate name rejected");
         assert!(duplicate.contains("已存在"));
 
@@ -964,7 +908,7 @@ mod tests {
             .contains("标识无效"));
         assert!(manager
             .update_instance(
-                "frostspine".to_string(),
+                target_id.clone(),
                 InstanceInput {
                     name: "有效名称".to_string(),
                     minecraft_version: "1.21/../x".to_string(),
@@ -978,7 +922,7 @@ mod tests {
             .contains("路径分隔符"));
         assert!(manager
             .update_instance(
-                "frostspine".to_string(),
+                target_id.clone(),
                 InstanceInput {
                     name: "有效名称".to_string(),
                     minecraft_version: "1.21.4".to_string(),
@@ -991,7 +935,7 @@ mod tests {
             .expect_err("low memory rejected")
             .contains("内存分配"));
         assert!(manager
-            .rename_instance("frostspine".to_string(), "  ".to_string())
+            .rename_instance(target_id.clone(), "  ".to_string())
             .expect_err("empty name rejected")
             .contains("不能为空"));
         assert!(manager
@@ -1003,7 +947,7 @@ mod tests {
         let frost = reloaded
             .instances
             .iter()
-            .find(|instance| instance.id == "frostspine")
+            .find(|instance| instance.id == target_id)
             .expect("persisted update");
         assert_eq!(frost.name, "极光档案");
         assert_eq!(frost.minecraft_version, "1.21.5");
@@ -1015,30 +959,44 @@ mod tests {
     fn deletes_current_instance_and_does_not_reseed_empty_storage() {
         let root = TestRoot::new("delete");
         let manager = root.manager();
-        let initial = manager.launcher_state().expect("initial state");
-        let twilight_dir = initial
-            .instances
-            .iter()
-            .find(|instance| instance.id == "twilight-vale")
-            .expect("twilight")
-            .instance_directory
+        manager.launcher_state().expect("initial state");
+        let first_id = manager
+            .create_instance(create_input("第一实例"))
+            .expect("create first")
+            .instances[0]
+            .id
             .clone();
-
+        let second_id = manager
+            .create_instance(create_input("第二实例"))
+            .expect("create second")
+            .instances[0]
+            .id
+            .clone();
         let state = manager
-            .delete_instance("twilight-vale".to_string())
-            .expect("delete selected");
+            .create_instance(create_input("第三实例"))
+            .expect("create third");
+        let third_id = state.instances[0].id.clone();
+        let removed_dir = state.instances[0].instance_directory.clone();
+        assert_eq!(
+            state.selected_instance_id.as_deref(),
+            Some(third_id.as_str())
+        );
+
+        let state = manager.delete_instance(third_id).expect("delete selected");
         assert_eq!(state.instances.len(), 2);
-        assert_eq!(state.selected_instance_id.as_deref(), Some("frostspine"));
-        assert!(!Path::new(&twilight_dir).exists());
+        assert_eq!(
+            state.selected_instance_id.as_deref(),
+            Some(second_id.as_str())
+        );
+        assert!(!Path::new(&removed_dir).exists());
 
-        let state = manager
-            .delete_instance("frostspine".to_string())
-            .expect("delete second");
-        assert_eq!(state.selected_instance_id.as_deref(), Some("emberlands"));
+        let state = manager.delete_instance(second_id).expect("delete second");
+        assert_eq!(
+            state.selected_instance_id.as_deref(),
+            Some(first_id.as_str())
+        );
 
-        let state = manager
-            .delete_instance("emberlands".to_string())
-            .expect("delete last");
+        let state = manager.delete_instance(first_id).expect("delete last");
         assert!(state.instances.is_empty());
         assert_eq!(state.selected_instance_id, None);
         assert!(root.path.join(STATE_FILE).is_file());
@@ -1135,6 +1093,18 @@ mod tests {
         let root = TestRoot::new("corrupt");
         let manager = root.manager();
         manager.launcher_state().expect("initial state");
+        let existing_id = manager
+            .create_instance(create_input("现有实例"))
+            .expect("create existing instance")
+            .instances[0]
+            .id
+            .clone();
+        let healthy_id = manager
+            .create_instance(create_input("第二健康实例"))
+            .expect("create second healthy instance")
+            .instances[0]
+            .id
+            .clone();
         fs::write(
             root.path.join(STATE_FILE),
             r#"{"schemaVersion":1,"selectedInstanceId":"ghost"}"#,
@@ -1144,16 +1114,116 @@ mod tests {
         let repaired = root.manager().launcher_state().expect("repair selection");
         assert_eq!(
             repaired.selected_instance_id.as_deref(),
-            Some("twilight-vale")
+            Some(healthy_id.as_str())
         );
 
         let broken_dir = root.path.join(INSTANCES_DIR).join("broken");
         fs::create_dir_all(&broken_dir).expect("create broken dir");
-        fs::write(broken_dir.join(CONFIG_FILE), "{ not valid json").expect("write corrupt");
-        let error = root
+        let broken_path = broken_dir.join(CONFIG_FILE);
+        let corrupt_bytes = b"{ not valid json";
+        fs::write(&broken_path, corrupt_bytes).expect("write corrupt");
+
+        let state = root
             .manager()
             .launcher_state()
-            .expect_err("corrupt config should fail");
-        assert!(error.contains("实例配置损坏"));
+            .expect("corrupt instance must not block healthy instances");
+        assert_eq!(state.instances.len(), 2);
+        assert!(state.instances.iter().any(|item| item.id == existing_id));
+        assert!(state.instances.iter().any(|item| item.id == healthy_id));
+        assert_eq!(
+            state.selected_instance_id.as_deref(),
+            Some(healthy_id.as_str())
+        );
+        assert_eq!(state.load_issues.len(), 1);
+        assert_eq!(state.load_issues[0].path, broken_path.display().to_string());
+        assert!(state.load_issues[0].error.contains("实例配置损坏"));
+        assert_eq!(fs::read(&broken_path).unwrap(), corrupt_bytes);
+        assert!(!broken_dir.join(GAME_DIR_NAME).exists());
+
+        let updated = root
+            .manager()
+            .rename_instance(healthy_id.clone(), "仍可修改".to_string())
+            .expect("healthy instance remains usable");
+        assert!(updated
+            .instances
+            .iter()
+            .any(|item| item.id == healthy_id && item.name == "仍可修改"));
+        assert_eq!(fs::read(&broken_path).unwrap(), corrupt_bytes);
+    }
+
+    #[test]
+    fn directory_repair_failure_is_isolated_without_modifying_broken_path() {
+        let root = TestRoot::new("repair-failure");
+        let manager = root.manager();
+        manager.launcher_state().expect("initial state");
+        let healthy = manager
+            .create_instance(create_input("健康实例"))
+            .expect("create healthy instance");
+        let healthy_id = healthy.instances[0].id.clone();
+        let broken = manager
+            .create_instance(create_input("目录损坏实例"))
+            .expect("create broken instance");
+        let broken_id = broken.instances[0].id.clone();
+        let broken_dir = PathBuf::from(&broken.instances[0].instance_directory);
+        let broken_game_path = broken_dir.join(GAME_DIR_NAME);
+        fs::remove_dir_all(&broken_game_path).expect("remove original game dir");
+        let sentinel = b"not a directory";
+        fs::write(&broken_game_path, sentinel).expect("replace game dir with file");
+
+        let state = root
+            .manager()
+            .launcher_state()
+            .expect("directory repair failure must not block healthy instances");
+
+        assert_eq!(state.instances.len(), 1);
+        assert_eq!(state.instances[0].id, healthy_id);
+        assert_eq!(
+            state.selected_instance_id.as_deref(),
+            Some(healthy_id.as_str())
+        );
+        assert_eq!(state.load_issues.len(), 1);
+        assert_eq!(state.load_issues[0].path, broken_dir.display().to_string());
+        assert!(state.load_issues[0].error.contains("修复实例目录"));
+        assert!(!state.instances.iter().any(|item| item.id == broken_id));
+        assert_eq!(fs::read(&broken_game_path).unwrap(), sentinel);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_atomic_config_update_preserves_existing_instance_bytes() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = TestRoot::new("atomic-config");
+        let manager = root.manager();
+        manager.launcher_state().expect("initial state");
+        let created = manager
+            .create_instance(create_input("原子写入"))
+            .expect("create instance");
+        let target = created.instances[0].clone();
+        let original = fs::read(&target.config_path).expect("original config");
+        let mut config = manager
+            .read_instance_config(&target.id)
+            .expect("read config before locking");
+        config.name = "无法替换".to_string();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target.config_path)
+            .expect("lock config");
+
+        let error = manager
+            .write_config_locked(&config)
+            .expect_err("locked destination must reject replacement");
+        assert!(error.contains("保存"));
+        drop(locked);
+
+        assert_eq!(fs::read(&target.config_path).unwrap(), original);
+        assert_eq!(root.manager().launcher_state().unwrap().instances.len(), 1);
+        let leftover_temps = fs::read_dir(&target.instance_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
     }
 }

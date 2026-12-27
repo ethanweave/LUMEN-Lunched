@@ -3,23 +3,28 @@ use crate::java::{JavaManager, JavaProgress, JavaProgressCallback};
 use crate::vanilla::download::{
     extract_archive, fetch_bytes_with_retry, file_matches, make_client, normalize_sha1, now_millis,
     safe_join, safe_relative_path, sha1_file, storage_segment, validate_version_id,
-    write_atomic_bytes, DownloadError, FileKind, FileTask,
+    write_atomic_bytes, write_atomic_json, DownloadError, FileKind, FileTask,
 };
 use crate::vanilla::metadata::{
     build_install_plan, rules_allow, AssetIndexInfo, AssetIndexRef, AssetObject, DownloadInfo,
     InstallPlan, Library, ResolvedVersion, Rule, TargetPlatform,
 };
+use crate::vanilla::{repair_launch_files, LaunchRepairProgress};
 use futures_util::{stream, StreamExt};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+#[cfg(windows)]
+use std::ffi::c_void;
 use std::fmt;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -30,13 +35,30 @@ pub const LOG_EVENT: &str = "game-log";
 
 const LAUNCHER_NAME: &str = "LUMEN";
 const INSTALL_STATE_FILE: &str = "vanilla-installations.json";
+const GAME_STATE_SCHEMA: u32 = 1;
+const SESSION_FILE: &str = "session.json";
+const LOGS_DIRECTORY: &str = "logs";
+const DIAGNOSTICS_DIRECTORY: &str = "diagnostics";
+const CRASH_REPORTS_DIRECTORY: &str = "crash-reports";
 const MAX_LOG_LINES: usize = 2000;
 const MAX_LOG_LINE_CHARS: usize = 4000;
+const MAX_LOG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ARCHIVED_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ARCHIVED_CRASH_REPORTS: usize = 8;
+const MAX_RETAINED_LOG_FILES: usize = 40;
+const CRASH_TIMESTAMP_GRACE_MS: u64 = 5_000;
 const VALIDATION_CONCURRENCY: usize = 8;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const STOP_GRACE: Duration = Duration::from_secs(5);
+const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const WINDOWS_COMMAND_LINE_LIMIT: usize = 32_766;
+const LAUNCH_ARGUMENT_DIRECTORY: &str = ".launch-args";
+const STOP_ACCESS_DENIED_MESSAGE: &str = "无法结束 Minecraft 进程：权限不足。请在任务管理器中结束对应 Java 进程，或关闭游戏后以管理员身份重新打开 LUMEN；LUMEN 将保持“正在停止”并继续重试。";
 
 static NEXT_VALIDATION_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_GAME_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct GameIdentity {
     pub uuid: String,
@@ -105,7 +127,21 @@ pub struct GameLaunchSnapshot {
     pub duration_ms: Option<u64>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub diagnosis: Option<GameDiagnosis>,
+    #[serde(default)]
+    pub session_log_path: Option<String>,
     pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GameDiagnosis {
+    pub code: String,
+    pub title: String,
+    pub summary: String,
+    pub archive_path: Option<String>,
+    pub crash_report_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,15 +154,44 @@ pub struct GameLogEntry {
     pub line: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ProcessIdentity {
+    pid: u32,
+    created_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedGameSession {
+    schema_version: u32,
+    snapshot: GameLaunchSnapshot,
+    #[serde(default)]
+    process_identity: Option<ProcessIdentity>,
+    #[serde(default)]
+    game_directory: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GameOperationReservation {
+    id: u64,
+    instance_id: Option<String>,
+    action: String,
+}
+
 struct GameState {
     snapshot: Option<GameLaunchSnapshot>,
     logs: VecDeque<GameLogEntry>,
     next_sequence: u64,
     stop_sender: Option<oneshot::Sender<()>>,
+    process_identity: Option<ProcessIdentity>,
+    game_directory: Option<PathBuf>,
+    operations: Vec<GameOperationReservation>,
 }
 
 struct GameShared {
     shared_root: PathBuf,
+    storage_root: PathBuf,
     state: Mutex<GameState>,
 }
 
@@ -134,19 +199,117 @@ pub struct GameManager {
     shared: Arc<GameShared>,
 }
 
+pub struct GameOperationGuard {
+    shared: Arc<GameShared>,
+    operation_id: u64,
+}
+
+impl Drop for GameOperationGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .operations
+            .retain(|operation| operation.id != self.operation_id);
+    }
+}
+
+pub struct LaunchReservation {
+    shared: Arc<GameShared>,
+    app: Option<AppHandle>,
+    job_id: String,
+    instance: ManagedInstance,
+    armed: bool,
+}
+
+impl LaunchReservation {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn fail(mut self, message: &str) -> String {
+        self.disarm();
+        fail_job(&self.shared, self.app.as_ref(), &self.job_id, message, &[]);
+        message.to_string()
+    }
+}
+
+impl Drop for LaunchReservation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        fail_job(
+            &self.shared,
+            self.app.as_ref(),
+            &self.job_id,
+            "启动任务已取消或中断",
+            &[],
+        );
+    }
+}
+
 impl GameManager {
     pub fn new(app_data_root: PathBuf) -> Self {
-        Self {
+        let storage_root = app_data_root.join("game");
+        let manager = Self {
             shared: Arc::new(GameShared {
                 shared_root: app_data_root.join("shared").join("vanilla"),
+                storage_root: storage_root.clone(),
                 state: Mutex::new(GameState {
                     snapshot: None,
                     logs: VecDeque::new(),
                     next_sequence: 0,
                     stop_sender: None,
+                    process_identity: None,
+                    game_directory: None,
+                    operations: Vec::new(),
                 }),
             }),
+        };
+        manager.restore_persisted_session();
+        manager
+    }
+
+    fn restore_persisted_session(&self) {
+        restore_persisted_session(&self.shared);
+    }
+
+    pub fn start_recovery_monitor(&self, app: AppHandle) {
+        start_recovery_monitor(self.shared.clone(), Some(app));
+    }
+
+    pub fn open_artifact(&self, kind: &str) -> Result<(), String> {
+        let snapshot = self
+            .snapshot()
+            .ok_or_else(|| "当前没有可查看的游戏会话".to_string())?;
+        let path = match kind {
+            "log" => snapshot.session_log_path.map(PathBuf::from),
+            "diagnostic" => snapshot
+                .diagnosis
+                .as_ref()
+                .and_then(|diagnosis| diagnosis.archive_path.as_deref())
+                .map(PathBuf::from),
+            "crash_report" => snapshot
+                .diagnosis
+                .as_ref()
+                .and_then(|diagnosis| diagnosis.crash_report_path.as_deref())
+                .map(PathBuf::from),
+            _ => return Err("不支持的游戏诊断条目".to_string()),
         }
+        .ok_or_else(|| "本次游戏会话没有对应的诊断文件".to_string())?;
+        if !path.exists() {
+            return Err(format!("诊断文件不存在：{}", path.display()));
+        }
+        open::that_detached(&path).map_err(|error| format!("无法打开 {}：{error}", path.display()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_recovery_monitor_without_events(&self) {
+        start_recovery_monitor(self.shared.clone(), None);
     }
 
     pub fn snapshot(&self) -> Option<GameLaunchSnapshot> {
@@ -156,6 +319,107 @@ impl GameManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .snapshot
             .clone()
+    }
+
+    #[cfg(test)]
+    pub fn has_active_process(&self) -> bool {
+        self.snapshot()
+            .is_some_and(|snapshot| is_active_status(&snapshot.status))
+    }
+
+    #[cfg(test)]
+    pub fn ensure_instance_idle(&self, instance_id: &str, action: &str) -> Result<(), String> {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.instance_id == instance_id && is_active_status(&snapshot.status)
+        }) {
+            Err(format!(
+                "实例正在启动或运行 Minecraft，暂时不能{action}；请先停止游戏"
+            ))
+        } else if let Some(operation) = state.operations.iter().find(|operation| {
+            operation.instance_id.is_none() || operation.instance_id.as_deref() == Some(instance_id)
+        }) {
+            Err(format!(
+                "实例正在{}，暂时不能{action}；请等待操作完成",
+                operation.action
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn reserve_instance_operation(
+        &self,
+        instance_id: &str,
+        action: &str,
+    ) -> Result<GameOperationGuard, String> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.instance_id == instance_id && is_active_status(&snapshot.status)
+        }) {
+            return Err(format!(
+                "实例正在启动或运行 Minecraft，暂时不能{action}；请先停止游戏"
+            ));
+        }
+        if let Some(operation) = state.operations.iter().find(|operation| {
+            operation.instance_id.is_none() || operation.instance_id.as_deref() == Some(instance_id)
+        }) {
+            return Err(format!(
+                "实例正在{}，暂时不能{action}；请等待操作完成",
+                operation.action
+            ));
+        }
+        let operation_id = NEXT_GAME_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
+        state.operations.push(GameOperationReservation {
+            id: operation_id,
+            instance_id: Some(instance_id.to_string()),
+            action: action.to_string(),
+        });
+        Ok(GameOperationGuard {
+            shared: self.shared.clone(),
+            operation_id,
+        })
+    }
+
+    pub fn reserve_runtime_operation(&self, action: &str) -> Result<GameOperationGuard, String> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| is_active_status(&snapshot.status))
+        {
+            return Err(format!(
+                "游戏进程正在运行或准备中，暂时不能{action}；请先停止游戏"
+            ));
+        }
+        if let Some(operation) = state.operations.first() {
+            return Err(format!(
+                "实例操作「{}」正在进行，暂时不能{action}",
+                operation.action
+            ));
+        }
+        let operation_id = NEXT_GAME_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
+        state.operations.push(GameOperationReservation {
+            id: operation_id,
+            instance_id: None,
+            action: action.to_string(),
+        });
+        Ok(GameOperationGuard {
+            shared: self.shared.clone(),
+            operation_id,
+        })
     }
 
     pub fn recent_logs(&self) -> Vec<GameLogEntry> {
@@ -192,22 +456,35 @@ impl GameManager {
         snapshot.status = "stopping".to_string();
         snapshot.message = "正在结束 Minecraft 游戏进程…".to_string();
         snapshot.updated_at = now_millis();
-        sender
+        let result = sender
             .send(())
-            .map_err(|_| "游戏进程监控通道已关闭".to_string())?;
+            .map_err(|_| "游戏进程监控通道已关闭".to_string());
+        let _ = persist_state_record(&self.shared, &state);
+        result?;
         Ok(true)
     }
 
-    pub async fn launch(
+    pub fn begin_launch(
         &self,
         app: &AppHandle,
         instances: &InstanceManager,
-        java: &JavaManager,
         instance_id: &str,
+    ) -> Result<LaunchReservation, String> {
+        self.begin_launch_internal(Some(app.clone()), instances, instance_id)
+    }
+
+    pub async fn launch_reserved(
+        &self,
+        reservation: LaunchReservation,
+        java: &JavaManager,
         identity: GameIdentity,
     ) -> Result<GameLaunchSnapshot, String> {
-        self.launch_internal(Some(app.clone()), instances, java, instance_id, identity)
+        self.launch_reserved_internal(reservation, java, identity)
             .await
+    }
+
+    pub fn fail_launch(&self, reservation: LaunchReservation, message: &str) -> String {
+        reservation.fail(message)
     }
 
     #[cfg(test)]
@@ -218,21 +495,31 @@ impl GameManager {
         instance_id: &str,
         identity: GameIdentity,
     ) -> Result<GameLaunchSnapshot, String> {
-        self.launch_internal(None, instances, java, instance_id, identity)
+        let reservation = self.begin_launch_internal(None, instances, instance_id)?;
+        self.launch_reserved_internal(reservation, java, identity)
             .await
     }
 
-    async fn launch_internal(
+    #[cfg(test)]
+    pub(crate) fn begin_launch_without_events(
+        &self,
+        instances: &InstanceManager,
+        instance_id: &str,
+    ) -> Result<LaunchReservation, String> {
+        self.begin_launch_internal(None, instances, instance_id)
+    }
+
+    fn begin_launch_internal(
         &self,
         app: Option<AppHandle>,
         instances: &InstanceManager,
-        java: &JavaManager,
         instance_id: &str,
-        identity: GameIdentity,
-    ) -> Result<GameLaunchSnapshot, String> {
-        identity.validate()?;
+    ) -> Result<LaunchReservation, String> {
         let instance = instances.resolve_instance(instance_id)?;
+        let game_directory = resolve_game_directory(&instance)?;
         let job_id = format!("game-{}-{}", now_millis(), std::process::id());
+        let session_log_path = log_path_for_job(&self.shared.storage_root, &job_id);
+        prepare_log_storage(&self.shared.storage_root, &session_log_path);
         let initial = GameLaunchSnapshot {
             job_id: job_id.clone(),
             instance_id: instance.id.clone(),
@@ -247,6 +534,8 @@ impl GameManager {
             duration_ms: None,
             exit_code: None,
             error: None,
+            diagnosis: None,
+            session_log_path: Some(session_log_path.display().to_string()),
             updated_at: now_millis(),
         };
         {
@@ -262,29 +551,80 @@ impl GameManager {
             {
                 return Err("已有 Minecraft 游戏实例正在启动或运行".to_string());
             }
+            if let Some(operation) = state.operations.iter().find(|operation| {
+                operation.instance_id.is_none()
+                    || operation.instance_id.as_deref() == Some(instance_id)
+            }) {
+                return Err(format!(
+                    "实例正在{}，暂时不能启动 Minecraft；请等待操作完成",
+                    operation.action
+                ));
+            }
+            let previous_snapshot = state.snapshot.clone();
+            let previous_logs = state.logs.clone();
+            let previous_next_sequence = state.next_sequence;
+            let previous_process_identity = state.process_identity.clone();
+            let previous_game_directory = state.game_directory.clone();
             state.logs.clear();
             state.next_sequence = 0;
             state.stop_sender = None;
+            state.process_identity = None;
+            state.game_directory = Some(game_directory);
             state.snapshot = Some(initial.clone());
+            if let Err(error) = persist_state_record(&self.shared, &state) {
+                state.snapshot = previous_snapshot;
+                state.logs = previous_logs;
+                state.next_sequence = previous_next_sequence;
+                state.process_identity = previous_process_identity;
+                state.game_directory = previous_game_directory;
+                return Err(format!("保存启动会话失败：{error}"));
+            }
         }
         emit_snapshot(app.as_ref(), &initial);
+        Ok(LaunchReservation {
+            shared: self.shared.clone(),
+            app,
+            job_id,
+            instance,
+            armed: true,
+        })
+    }
 
+    async fn launch_reserved_internal(
+        &self,
+        mut reservation: LaunchReservation,
+        java: &JavaManager,
+        identity: GameIdentity,
+    ) -> Result<GameLaunchSnapshot, String> {
+        if let Err(error) = identity.validate() {
+            return Err(reservation.fail(&error));
+        }
         let secrets = Arc::new(identity.redaction_secrets());
         let result = self
             .run_launch(
-                app.clone(),
-                &job_id,
-                &instance,
+                reservation.app.clone(),
+                &reservation.job_id,
+                &reservation.instance,
                 java,
                 &identity,
                 secrets.clone(),
             )
             .await;
         match result {
-            Ok(snapshot) => Ok(snapshot),
+            Ok(snapshot) => {
+                reservation.disarm();
+                Ok(snapshot)
+            }
             Err(error) => {
                 let error = sanitize_text(&error, &secrets);
-                fail_job(&self.shared, app.as_ref(), &job_id, &error, &secrets);
+                reservation.disarm();
+                fail_job(
+                    &reservation.shared,
+                    reservation.app.as_ref(),
+                    &reservation.job_id,
+                    &error,
+                    &secrets,
+                );
                 Err(error)
             }
         }
@@ -380,6 +720,13 @@ impl GameManager {
             identity,
             &target,
         )?;
+        let process_arguments = prepare_process_arguments(
+            &self.shared.shared_root,
+            job_id,
+            &launch,
+            runtime.major_version,
+            &secrets,
+        )?;
 
         update_snapshot(&self.shared, app.as_ref(), job_id, |snapshot| {
             snapshot.status = "starting".to_string();
@@ -388,13 +735,11 @@ impl GameManager {
         });
         let mut command = Command::new(&launch.executable);
         command
-            .args(&launch.arguments)
+            .args(&process_arguments.arguments)
             .current_dir(&launch.working_directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
 
         spawn_tracked_process(
             self.shared.clone(),
@@ -405,6 +750,8 @@ impl GameManager {
             instance.minecraft_version.clone(),
             command,
             secrets,
+            process_arguments.argfile_path,
+            launch.working_directory.clone(),
         )
         .await
     }
@@ -429,7 +776,7 @@ fn update_snapshot(
     job_id: &str,
     update: impl FnOnce(&mut GameLaunchSnapshot),
 ) {
-    let snapshot = {
+    let (snapshot, record) = {
         let mut state = shared
             .state
             .lock()
@@ -442,9 +789,19 @@ fn update_snapshot(
         }
         update(snapshot);
         snapshot.updated_at = now_millis();
-        snapshot.clone()
+        (snapshot.clone(), persisted_session_from_state(&state))
     };
+    if let Some(record) = record.as_ref() {
+        let _ = persist_session_record(shared, record);
+    }
     emit_snapshot(app, &snapshot);
+    if snapshot
+        .diagnosis
+        .as_ref()
+        .is_some_and(|diagnosis| diagnosis.archive_path.is_some())
+    {
+        let _ = write_diagnosis_artifact(shared, &snapshot);
+    }
 }
 
 fn append_log(
@@ -474,6 +831,13 @@ fn append_log(
         while state.logs.len() > MAX_LOG_LINES {
             state.logs.pop_front();
         }
+        if let Some(path) = state
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.session_log_path.as_deref())
+        {
+            let _ = persist_log_entry(Path::new(path), &entry);
+        }
         entry
     };
     if let Some(app) = app {
@@ -497,12 +861,43 @@ fn fail_job(
         &format!("启动失败：{message}"),
         secrets,
     );
+    let (started_at, log_path, game_directory) = {
+        let state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.started_at)
+                .unwrap_or_else(now_millis),
+            state
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.session_log_path.clone())
+                .map(PathBuf::from),
+            state.game_directory.clone(),
+        )
+    };
+    let diagnosis = diagnose_terminal_session(
+        "failed",
+        None,
+        Some(message),
+        started_at,
+        game_directory.as_deref(),
+        log_path.as_deref(),
+        &shared.storage_root,
+        job_id,
+        secrets,
+    );
     let ended_at = now_millis();
     update_snapshot(shared, app, job_id, |snapshot| {
         snapshot.status = "failed".to_string();
         snapshot.message = "Minecraft 未能启动".to_string();
         snapshot.error = Some(message.to_string());
         snapshot.ended_at = Some(ended_at);
+        snapshot.diagnosis = Some(diagnosis);
         snapshot.duration_ms = Some(
             snapshot
                 .started_at
@@ -515,6 +910,9 @@ fn fail_job(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     state.stop_sender = None;
+    state.process_identity = None;
+    let _ = persist_state_record(shared, &state);
+    let _ = fs::remove_file(argfile_path_for_job(&shared.shared_root, job_id));
 }
 
 fn sanitize_text(text: &str, secrets: &[String]) -> String {
@@ -541,6 +939,665 @@ fn sanitize_log_line(line: &str, secrets: &[String]) -> String {
     }
 }
 
+fn log_path_for_job(storage_root: &Path, job_id: &str) -> PathBuf {
+    storage_root
+        .join(LOGS_DIRECTORY)
+        .join(format!("{job_id}.jsonl"))
+}
+
+fn prepare_log_storage(storage_root: &Path, current_log: &Path) {
+    let logs_directory = storage_root.join(LOGS_DIRECTORY);
+    let _ = fs::create_dir_all(&logs_directory);
+    let mut files = match fs::read_dir(&logs_directory) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_string_lossy();
+                if !path.is_file()
+                    || path == current_log
+                    || !(name.ends_with(".jsonl") || name.ends_with(".jsonl.1"))
+                {
+                    return None;
+                }
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0);
+                Some((modified, path))
+            })
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    files.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, path) in files.into_iter().skip(MAX_RETAINED_LOG_FILES) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn persist_log_entry(path: &Path, entry: &GameLogEntry) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("日志路径缺少父目录：{}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("创建日志目录 {} 失败：{error}", parent.display()))?;
+    let mut encoded =
+        serde_json::to_vec(entry).map_err(|error| format!("序列化游戏日志失败：{error}"))?;
+    encoded.push(b'\n');
+    if fs::metadata(path)
+        .map(|metadata| metadata.len().saturating_add(encoded.len() as u64))
+        .unwrap_or(0)
+        > MAX_LOG_FILE_BYTES
+    {
+        rotate_persisted_log(path)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("打开游戏日志 {} 失败：{error}", path.display()))?;
+    file.write_all(&encoded)
+        .map_err(|error| format!("写入游戏日志 {} 失败：{error}", path.display()))
+}
+
+fn rotate_persisted_log(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("game-session.jsonl");
+    let backup = path.with_file_name(format!("{file_name}.1"));
+    if backup.exists() {
+        fs::remove_file(&backup)
+            .map_err(|error| format!("替换旧游戏日志 {} 失败：{error}", backup.display()))?;
+    }
+    fs::rename(path, &backup)
+        .map_err(|error| format!("轮转游戏日志 {} 失败：{error}", path.display()))
+}
+
+fn load_session_logs(path: &Path, job_id: &str) -> Vec<GameLogEntry> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("game-session.jsonl");
+    let backup = path.with_file_name(format!("{file_name}.1"));
+    let mut entries = BTreeMap::new();
+    for candidate in [backup, path.to_path_buf()] {
+        let Ok(content) = fs::read_to_string(&candidate) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Ok(entry) = serde_json::from_str::<GameLogEntry>(line) else {
+                continue;
+            };
+            if entry.job_id == job_id {
+                entries.insert(entry.sequence, entry);
+            }
+        }
+    }
+    entries
+        .into_values()
+        .rev()
+        .take(MAX_LOG_LINES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn persisted_session_from_state(state: &GameState) -> Option<PersistedGameSession> {
+    let snapshot = state.snapshot.clone()?;
+    Some(PersistedGameSession {
+        schema_version: GAME_STATE_SCHEMA,
+        snapshot,
+        process_identity: state.process_identity.clone(),
+        game_directory: state
+            .game_directory
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    })
+}
+
+fn persist_session_record(
+    shared: &GameShared,
+    record: &PersistedGameSession,
+) -> Result<(), String> {
+    fs::create_dir_all(&shared.storage_root).map_err(|error| {
+        format!(
+            "创建游戏状态目录 {} 失败：{error}",
+            shared.storage_root.display()
+        )
+    })?;
+    write_atomic_json(&shared.storage_root.join(SESSION_FILE), record)
+}
+
+fn persist_state_record(shared: &GameShared, state: &GameState) -> Result<(), String> {
+    match persisted_session_from_state(state) {
+        Some(record) => persist_session_record(shared, &record),
+        None => Ok(()),
+    }
+}
+
+fn restore_persisted_session(shared: &Arc<GameShared>) {
+    restore_persisted_session_with_probe(shared, probe_attached_process);
+}
+
+fn managed_session_log_path(managed_log_root: &Path, recorded: &str) -> Option<PathBuf> {
+    let recorded_path = PathBuf::from(recorded);
+    if recorded_path.starts_with(managed_log_root) {
+        return Some(recorded_path);
+    }
+    let canonical_root = fs::canonicalize(managed_log_root).ok()?;
+    let canonical_recorded = fs::canonicalize(&recorded_path).ok()?;
+    canonical_recorded
+        .starts_with(&canonical_root)
+        .then_some(canonical_recorded)
+}
+
+fn restore_persisted_session_with_probe<P>(shared: &Arc<GameShared>, mut probe: P)
+where
+    P: FnMut(&ProcessIdentity) -> ProcessProbe,
+{
+    let session_path = shared.storage_root.join(SESSION_FILE);
+    let Ok(content) = fs::read_to_string(&session_path) else {
+        return;
+    };
+    let Ok(mut record) = serde_json::from_str::<PersistedGameSession>(&content) else {
+        return;
+    };
+    if record.schema_version != GAME_STATE_SCHEMA {
+        return;
+    }
+
+    let managed_log_root = shared.storage_root.join(LOGS_DIRECTORY);
+    let log_path = record
+        .snapshot
+        .session_log_path
+        .as_deref()
+        .and_then(|recorded| managed_session_log_path(&managed_log_root, recorded));
+    let mut logs = log_path
+        .as_deref()
+        .map(|path| load_session_logs(path, &record.snapshot.job_id))
+        .unwrap_or_default();
+    let mut next_sequence = logs
+        .last()
+        .map(|entry| entry.sequence.saturating_add(1))
+        .unwrap_or(0);
+    let mut changed = false;
+
+    let active = is_active_status(&record.snapshot.status);
+    let mut preserve_active = false;
+    if active {
+        let requires_identity = matches!(record.snapshot.status.as_str(), "running" | "stopping");
+        let invalid_identity = record.process_identity.as_ref().is_some_and(|identity| {
+            identity.pid == 0
+                || identity.created_at == 0
+                || record.snapshot.pid.is_some_and(|pid| pid != identity.pid)
+        });
+        if invalid_identity || (requires_identity && record.process_identity.is_none()) {
+            settle_abandoned_session(
+                shared,
+                &mut record,
+                log_path.as_deref(),
+                &mut logs,
+                &mut next_sequence,
+                true,
+            );
+            changed = true;
+        } else {
+            let observed = match record.process_identity.as_ref() {
+                Some(identity) => probe(identity),
+                None => ProcessProbe::Exited(None),
+            };
+            match observed {
+                ProcessProbe::Running(_) | ProcessProbe::Unknown(_) => preserve_active = true,
+                ProcessProbe::Exited(_) | ProcessProbe::Reused => {
+                    settle_abandoned_session(
+                        shared,
+                        &mut record,
+                        log_path.as_deref(),
+                        &mut logs,
+                        &mut next_sequence,
+                        false,
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !active || !preserve_active {
+        let _ = fs::remove_file(argfile_path_for_job(
+            &shared.shared_root,
+            &record.snapshot.job_id,
+        ));
+    }
+    if !active && record.process_identity.take().is_some() {
+        changed = true;
+    }
+
+    if changed {
+        let _ = persist_session_record(shared, &record);
+        let _ = write_diagnosis_artifact(shared, &record.snapshot);
+    }
+    logs = logs
+        .into_iter()
+        .rev()
+        .take(MAX_LOG_LINES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.snapshot = Some(record.snapshot);
+    state.logs = logs.into();
+    state.next_sequence = next_sequence;
+    state.process_identity = record.process_identity;
+    state.game_directory = record.game_directory.map(PathBuf::from);
+    state.stop_sender = None;
+}
+
+fn settle_abandoned_session(
+    shared: &GameShared,
+    record: &mut PersistedGameSession,
+    log_path: Option<&Path>,
+    logs: &mut Vec<GameLogEntry>,
+    next_sequence: &mut u64,
+    invalid_identity: bool,
+) {
+    let ended_at = now_millis();
+    let previous_status = record.snapshot.status.as_str();
+    let (status, log_line, error, message) = if invalid_identity {
+        (
+            "abnormal_exit",
+            "持久化记录缺少可验证的进程身份，已释放实例状态且未结束未知进程",
+            Some("无法验证原 Minecraft 进程身份，未尝试结束任何进程".to_string()),
+            "无法确认 Minecraft 进程身份",
+        )
+    } else if previous_status == "stopping" {
+        (
+            "stopped",
+            "启动器重启后确认游戏进程已结束",
+            None,
+            "游戏已被用户停止",
+        )
+    } else if previous_status == "running" {
+        (
+            "abnormal_exit",
+            "启动器重启后未找到原游戏进程，无法取得退出码",
+            Some("启动器重启后原游戏进程已不在运行".to_string()),
+            "无法确认 Minecraft 进程的退出状态",
+        )
+    } else {
+        (
+            "failed",
+            "启动器重启，未完成的启动任务已取消",
+            Some("启动器在游戏进程启动前退出".to_string()),
+            "启动任务因启动器重启而中断",
+        )
+    };
+    record.snapshot.status = status.to_string();
+    record.snapshot.message = message.to_string();
+    record.snapshot.error = error.clone();
+    record.snapshot.exit_code = None;
+    record.snapshot.ended_at = Some(ended_at);
+    record.snapshot.duration_ms = Some(
+        record
+            .snapshot
+            .started_at
+            .map(|started| ended_at.saturating_sub(started))
+            .unwrap_or(0),
+    );
+    record.snapshot.updated_at = ended_at;
+    record.process_identity = None;
+    let entry = GameLogEntry {
+        job_id: record.snapshot.job_id.clone(),
+        sequence: *next_sequence,
+        timestamp: ended_at,
+        stream: "launcher".to_string(),
+        line: log_line.to_string(),
+    };
+    *next_sequence = next_sequence.saturating_add(1);
+    if let Some(path) = log_path {
+        let _ = persist_log_entry(path, &entry);
+    }
+    logs.push(entry);
+    let mut diagnosis = diagnose_terminal_session(
+        status,
+        record.snapshot.exit_code,
+        error.as_deref(),
+        record.snapshot.started_at.unwrap_or(0),
+        record.game_directory.as_deref().map(Path::new),
+        log_path,
+        &shared.storage_root,
+        &record.snapshot.job_id,
+        &[],
+    );
+    if invalid_identity {
+        diagnosis.code = "process_identity_invalid".to_string();
+        diagnosis.title = "无法确认游戏进程身份".to_string();
+        diagnosis.summary =
+            "持久化记录缺少有效 PID、创建时间或对应的进程 ID。LUMEN 已释放实例状态，且没有结束任何未经验证的进程。"
+                .to_string();
+        diagnosis.crash_report_path = None;
+    } else if status == "failed" {
+        diagnosis.code = "launcher_restarted".to_string();
+        diagnosis.title = "启动任务因启动器重启而中断".to_string();
+        diagnosis.summary = "启动器在原游戏进程创建前退出，本次启动任务没有继续执行。".to_string();
+        diagnosis.crash_report_path = None;
+    } else if status == "abnormal_exit" && diagnosis.code == "non_zero_exit" {
+        diagnosis.code = "process_lost".to_string();
+        diagnosis.title = "重启后未找到游戏进程".to_string();
+        diagnosis.summary =
+            "启动器重启后无法找到原 Minecraft 进程，因此不能取得其退出码。".to_string();
+    }
+    record.snapshot.diagnosis = Some(diagnosis);
+}
+
+fn diagnose_terminal_session(
+    status: &str,
+    exit_code: Option<i32>,
+    error: Option<&str>,
+    started_at: u64,
+    game_directory: Option<&Path>,
+    session_log_path: Option<&Path>,
+    storage_root: &Path,
+    job_id: &str,
+    secrets: &[String],
+) -> GameDiagnosis {
+    let should_archive = matches!(status, "abnormal_exit" | "failed");
+    let archive_directory =
+        should_archive.then(|| storage_root.join(DIAGNOSTICS_DIRECTORY).join(job_id));
+    let mut crash_report_path = None;
+    let mut evidence = String::new();
+
+    if let Some(directory) = archive_directory.as_deref() {
+        let _ = fs::create_dir_all(directory);
+        if let Some(log_path) = session_log_path {
+            if let Some(text) =
+                copy_sanitized_artifact(log_path, &directory.join("session.jsonl"), secrets, true)
+            {
+                evidence.push_str(&text);
+                evidence.push('\n');
+            }
+        }
+        if let Some(game_directory) = game_directory {
+            let (report_path, collected_evidence) =
+                collect_crash_artifacts(game_directory, directory, started_at, secrets);
+            crash_report_path = report_path;
+            evidence.push_str(&collected_evidence);
+        }
+    }
+
+    let archive_path = archive_directory
+        .as_ref()
+        .map(|path| path.display().to_string());
+    if status == "stopped" {
+        return GameDiagnosis {
+            code: "user_stopped".to_string(),
+            title: "游戏已由用户停止".to_string(),
+            summary: "退出请求由 LUMEN 发出，本次运行不会继续。".to_string(),
+            archive_path: None,
+            crash_report_path: None,
+        };
+    }
+    if status == "normal_exit" {
+        return GameDiagnosis {
+            code: "clean_exit".to_string(),
+            title: "进程正常退出".to_string(),
+            summary: "Minecraft 返回退出码 0，未发现需要处理的启动器侧异常。".to_string(),
+            archive_path: None,
+            crash_report_path: None,
+        };
+    }
+    if status == "failed" {
+        let detail = error
+            .map(|message| sanitize_redacted_text(message, secrets))
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or_else(|| "启动请求未能完成。".to_string());
+        return GameDiagnosis {
+            code: "launch_failed".to_string(),
+            title: "启动任务失败".to_string(),
+            summary: detail,
+            archive_path,
+            crash_report_path: None,
+        };
+    }
+
+    let (code, title, mut summary, suggestion) = classify_abnormal_exit(&evidence, exit_code);
+    if crash_report_path.is_none() && archive_path.is_some() {
+        summary.push_str(" 已归档本次会话日志和可用的 Minecraft 日志。");
+    }
+    if let Some(suggestion) = suggestion {
+        summary.push(' ');
+        summary.push_str(suggestion);
+    }
+    GameDiagnosis {
+        code: code.to_string(),
+        title: title.to_string(),
+        summary,
+        archive_path,
+        crash_report_path,
+    }
+}
+
+fn classify_abnormal_exit(
+    evidence: &str,
+    exit_code: Option<i32>,
+) -> (&'static str, &'static str, String, Option<&'static str>) {
+    let lower = evidence.to_ascii_lowercase();
+    if lower.contains("java.lang.outofmemoryerror")
+        || lower.contains("out of memory")
+        || lower.contains("could not reserve enough space for object heap")
+    {
+        return (
+            "out_of_memory",
+            "Java 内存不足",
+            "游戏进程因 Java 堆内存或本机内存不足而退出。".to_string(),
+            Some("可尝试降低实例内存分配、关闭其他程序，或减少同时加载的 Mod。"),
+        );
+    }
+    if lower.contains("exception_access_violation")
+        || lower.contains("glfw error")
+        || lower.contains("opengl error")
+        || lower.contains("wgl:")
+        || lower.contains("lwjgl") && (lower.contains("fatal error") || lower.contains("exception"))
+        || lower.contains("nvoglv64")
+        || lower.contains("atig6txx")
+    {
+        return (
+            "graphics_driver",
+            "图形渲染或驱动异常",
+            "崩溃日志包含 OpenGL、GLFW 或显卡驱动相关错误。".to_string(),
+            Some("请先更新显卡驱动，再检查实例是否启用了不兼容的光影或渲染 Mod。"),
+        );
+    }
+    if lower.contains("modloadingexception")
+        || lower.contains("mixinexception")
+        || lower.contains("failed to load mods")
+        || lower.contains("mod loading has failed")
+    {
+        return (
+            "mod_loader",
+            "Mod 或加载器加载失败",
+            "诊断证据显示 Mod 加载器、Mixin 或某个 Mod 在启动阶段失败。".to_string(),
+            Some("请检查加载器版本与 Mod 版本是否匹配，并查看归档日志中的首个 Caused by。"),
+        );
+    }
+    if lower.contains("unsupportedclassversionerror")
+        || lower.contains("noclassdeffounderror")
+        || lower.contains("classnotfoundexception")
+    {
+        return (
+            "runtime_compatibility",
+            "Java 或依赖版本不兼容",
+            "崩溃日志包含类缺失或 Java 版本不兼容错误。".to_string(),
+            Some("请确认实例绑定的 Java 主版本与 Minecraft、加载器要求一致。"),
+        );
+    }
+    if lower.contains("java.lang.") || lower.contains("exception") || lower.contains("caused by:") {
+        return (
+            "java_exception",
+            "Java 进程抛出异常",
+            "Minecraft 在运行期间抛出了 Java 异常并异常退出。".to_string(),
+            Some("请查看归档日志和崩溃报告中的首个异常堆栈。"),
+        );
+    }
+    let detail = exit_code
+        .map(|code| format!("Minecraft 返回非零退出码 {code}。"))
+        .unwrap_or_else(|| "Minecraft 被系统终止，未能取得退出码。".to_string());
+    (
+        "non_zero_exit",
+        "游戏进程异常退出",
+        detail,
+        Some("未在本次日志中命中已知崩溃特征，请查看归档证据。"),
+    )
+}
+
+fn collect_crash_artifacts(
+    game_directory: &Path,
+    archive_directory: &Path,
+    started_at: u64,
+    secrets: &[String],
+) -> (Option<String>, String) {
+    let cutoff = started_at.saturating_sub(CRASH_TIMESTAMP_GRACE_MS);
+    let crash_source = game_directory.join(CRASH_REPORTS_DIRECTORY);
+    let mut crash_files = collect_fresh_files(&crash_source, cutoff, true);
+    crash_files.sort_by(|left, right| right.0.cmp(&left.0));
+    crash_files.truncate(MAX_ARCHIVED_CRASH_REPORTS);
+
+    let crash_destination = archive_directory.join(CRASH_REPORTS_DIRECTORY);
+    let mut evidence = String::new();
+    let mut collected_report = None;
+    for (_, path) in crash_files {
+        let Some(file_name) = path.file_name() else {
+            continue;
+        };
+        let destination = crash_destination.join(file_name);
+        if let Some(text) = copy_sanitized_artifact(&path, &destination, secrets, false) {
+            if collected_report.is_none() {
+                collected_report = Some(destination.display().to_string());
+            }
+            evidence.push_str(&text);
+            evidence.push('\n');
+        }
+    }
+
+    let logs_source = game_directory.join("logs");
+    let log_destination = archive_directory.join("logs");
+    for file_name in ["latest.log", "debug.log", "fml-client-latest.log"] {
+        let source = logs_source.join(file_name);
+        if !file_is_fresh(&source, cutoff) {
+            continue;
+        }
+        if let Some(text) =
+            copy_sanitized_artifact(&source, &log_destination.join(file_name), secrets, false)
+        {
+            evidence.push_str(&text);
+            evidence.push('\n');
+        }
+    }
+    (collected_report, evidence)
+}
+
+fn collect_fresh_files(directory: &Path, cutoff: u64, text_only: bool) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file()
+                || (text_only
+                    && !path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")))
+            {
+                return None;
+            }
+            let modified = modified_millis(&path)?;
+            (modified >= cutoff).then_some((modified, path))
+        })
+        .collect()
+}
+
+fn file_is_fresh(path: &Path, cutoff: u64) -> bool {
+    path.is_file() && modified_millis(path).is_some_and(|modified| modified >= cutoff)
+}
+
+fn modified_millis(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis() as u64)
+}
+
+fn copy_sanitized_artifact(
+    source: &Path,
+    destination: &Path,
+    secrets: &[String],
+    session_log: bool,
+) -> Option<String> {
+    let metadata = fs::metadata(source).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_ARCHIVED_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(source).ok()?;
+    let sanitized = if session_log {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        sanitize_redacted_text(&String::from_utf8_lossy(&bytes), secrets)
+    };
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    fs::write(destination, sanitized.as_bytes()).ok()?;
+    Some(sanitized)
+}
+
+fn sanitize_redacted_text(text: &str, secrets: &[String]) -> String {
+    let mut sanitized = sanitize_text(text, secrets);
+    for pattern in [
+        r#"(?i)((?:--)?accesstoken(?:=|\s+))([^\s"]+)"#,
+        r#"(?i)("accesstoken"\s*:\s*")([^"]+)"#,
+        r"(?i)(token:)[^:\s]+:[^\s]+",
+    ] {
+        let regex = Regex::new(pattern).expect("valid redaction pattern");
+        sanitized = regex.replace_all(&sanitized, "${1}[已脱敏]").into_owned();
+    }
+    sanitized
+}
+
+fn write_diagnosis_artifact(
+    shared: &GameShared,
+    snapshot: &GameLaunchSnapshot,
+) -> Result<(), String> {
+    let Some(directory) = snapshot
+        .diagnosis
+        .as_ref()
+        .and_then(|diagnosis| diagnosis.archive_path.as_deref())
+        .map(PathBuf::from)
+    else {
+        return Ok(());
+    };
+    if !directory.starts_with(shared.storage_root.join(DIAGNOSTICS_DIRECTORY)) {
+        return Err("拒绝写入游戏状态目录之外的诊断归档".to_string());
+    }
+    write_atomic_json(&directory.join("diagnosis.json"), snapshot)
+}
+
 struct LaunchPreparation {
     plan: InstallPlan,
     asset_index: AssetIndexInfo,
@@ -560,6 +1617,9 @@ struct LoggingConfig {
 struct LaunchSpec {
     executable: PathBuf,
     arguments: Vec<String>,
+    jvm_arguments: Vec<String>,
+    main_class: String,
+    game_arguments: Vec<String>,
     working_directory: PathBuf,
 }
 
@@ -656,51 +1716,125 @@ async fn prepare_launch(
         secrets,
     );
 
-    let tasks = preparation.plan.tasks.clone();
-    let total_tasks = tasks.len().max(1) as f64;
-    let report_interval = ((tasks.len() / 20).max(1)) as usize;
-    let mut completed_tasks = 0_usize;
-    let mut last_reported = 0_usize;
-    let mut pending = stream::iter(tasks.into_iter().map(|task| async move {
-        tokio::task::spawn_blocking(move || verify_file_task(&task))
-            .await
-            .map_err(|error| format!("校验后台任务失败：{error}"))?
-    }))
-    .buffer_unordered(VALIDATION_CONCURRENCY);
-    while let Some(result) = pending.next().await {
-        result?;
-        completed_tasks += 1;
-        if completed_tasks == tasks_count_total(&preparation.plan)
-            || completed_tasks.saturating_sub(last_reported) >= report_interval
-        {
-            last_reported = completed_tasks;
-            let ratio = completed_tasks as f64 / total_tasks;
-            let progress = 8.0 + ratio * 28.0;
-            let message = format!(
-                "正在重新校验安装文件 SHA-1 · {completed_tasks}/{}",
-                tasks_count_total(&preparation.plan)
-            );
-            update_snapshot(shared, app, job_id, |snapshot| {
-                snapshot.message = message;
-                snapshot.progress = snapshot.progress.max(progress);
-            });
-        }
-    }
-
+    let failed_tasks = verify_plan_tasks(
+        shared,
+        app,
+        job_id,
+        &preparation.plan,
+        "正在重新校验安装文件 SHA-1",
+        8.0,
+        28.0,
+        true,
+    )
+    .await?;
     let plan_for_checks = preparation.plan.clone();
     let resource_checks = build_resource_checks(&plan_for_checks, &preparation.asset_index)?;
-    let native_check = tokio::task::spawn_blocking(move || {
-        verify_client_copy(&plan_for_checks)?;
-        verify_resources(&plan_for_checks, &resource_checks)?;
-        verify_natives(&plan_for_checks, preparation.installed_native_files)
-    })
-    .await
-    .map_err(|error| format!("校验原生库与资源后台任务失败：{error}"))??;
+    let native_check = verify_materialized_files(
+        plan_for_checks.clone(),
+        resource_checks.clone(),
+        preparation.installed_native_files,
+    )
+    .await;
+    let mut materialize_required = native_check.is_err();
+    let mut native_count = native_check.ok().flatten();
+
+    if !failed_tasks.is_empty() || materialize_required {
+        append_log(
+            shared,
+            app,
+            job_id,
+            "launcher",
+            &if failed_tasks.is_empty() {
+                "发现原生库或旧版资源目录结构异常，正在复用现有安装器重建".to_string()
+            } else {
+                format!(
+                    "发现 {} 个待修复依赖文件或目录结构异常，正在复用下载器自动补齐",
+                    failed_tasks.len()
+                )
+            },
+            secrets,
+        );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let progress_shared = shared.clone();
+        let progress_app = app.cloned();
+        let progress_job = job_id.to_string();
+        let repair_progress = Arc::new(move |progress: LaunchRepairProgress| {
+            let ratio = if progress.total > 0 {
+                progress.completed as f64 / progress.total as f64
+            } else {
+                1.0
+            };
+            update_snapshot(
+                &progress_shared,
+                progress_app.as_ref(),
+                &progress_job,
+                |snapshot| {
+                    snapshot.status = "validating".to_string();
+                    snapshot.message = progress.message.clone();
+                    snapshot.progress = snapshot.progress.max(12.0 + ratio * 28.0);
+                },
+            );
+        });
+        let repaired_native_count = repair_launch_files(
+            &preparation.plan,
+            job_id,
+            failed_tasks.clone(),
+            materialize_required,
+            cancel_flag,
+            repair_progress,
+        )
+        .await?;
+        if let Some(count) = repaired_native_count {
+            native_count = Some(count);
+            materialize_required = false;
+        }
+        let canonical_shared_root = shared
+            .shared_root
+            .canonicalize()
+            .map_err(|error| format!("无法解析共享 Vanilla 目录：{error}"))?;
+        validate_plan_paths(
+            &preparation.plan,
+            &canonical_shared_root,
+            &resolve_game_directory(instance)?,
+            &preparation.plan.version_json_instance_path,
+        )?;
+        let remaining_failures = verify_plan_tasks(
+            shared,
+            app,
+            job_id,
+            &preparation.plan,
+            "正在复验自动修复的安装文件",
+            40.0,
+            6.0,
+            false,
+        )
+        .await?;
+        if !remaining_failures.is_empty() {
+            return Err(format!(
+                "自动修复后仍有 {} 个安装文件未通过校验",
+                remaining_failures.len()
+            ));
+        }
+        native_count =
+            verify_materialized_files(preparation.plan.clone(), resource_checks, native_count)
+                .await?;
+        if materialize_required {
+            return Err("启动前文件修复未完成原生库或资源写入".to_string());
+        }
+        append_log(
+            shared,
+            app,
+            job_id,
+            "launcher",
+            "启动前自动修复完成，全部安装文件已重新通过校验",
+            secrets,
+        );
+    }
 
     update_snapshot(shared, app, job_id, |snapshot| {
         snapshot.message = format!(
             "完整性与 SHA-1 校验通过 · 原生文件 {} 个",
-            native_check.unwrap_or(0)
+            native_count.unwrap_or(0)
         );
         snapshot.progress = snapshot.progress.max(46.0);
     });
@@ -715,8 +1849,79 @@ async fn prepare_launch(
     Ok(preparation)
 }
 
-fn tasks_count_total(plan: &InstallPlan) -> usize {
-    plan.tasks.len()
+#[allow(clippy::too_many_arguments)]
+async fn verify_plan_tasks(
+    shared: &Arc<GameShared>,
+    app: Option<&AppHandle>,
+    job_id: &str,
+    plan: &InstallPlan,
+    label: &str,
+    base_progress: f64,
+    progress_span: f64,
+    treat_unchecked_as_failure: bool,
+) -> Result<Vec<FileTask>, String> {
+    let tasks = plan.tasks.clone();
+    let total_tasks = tasks.len().max(1) as f64;
+    let report_interval = ((tasks.len() / 20).max(1)) as usize;
+    let mut completed_tasks = 0_usize;
+    let mut last_reported = 0_usize;
+    let mut failed = Vec::new();
+    let mut pending = stream::iter(tasks.into_iter().map(|task| async move {
+        if treat_unchecked_as_failure && task.sha1.trim().is_empty() && !task.url.trim().is_empty()
+        {
+            return Ok((task, true));
+        }
+        let verification = tokio::task::spawn_blocking(move || {
+            let result = verify_file_task(&task);
+            (task, result.is_err())
+        })
+        .await
+        .map_err(|error| format!("校验后台任务失败：{error}"))?;
+        Ok::<_, String>(verification)
+    }))
+    .buffer_unordered(VALIDATION_CONCURRENCY);
+    while let Some(result) = pending.next().await {
+        let (task, needs_repair) = result?;
+        if needs_repair {
+            failed.push(task);
+        }
+        completed_tasks += 1;
+        if completed_tasks == plan.tasks.len()
+            || completed_tasks.saturating_sub(last_reported) >= report_interval
+        {
+            last_reported = completed_tasks;
+            let ratio = completed_tasks as f64 / total_tasks;
+            let progress = base_progress + ratio * progress_span;
+            let message = if failed.is_empty() {
+                format!("{label} · {completed_tasks}/{}", plan.tasks.len())
+            } else {
+                format!(
+                    "{label} · {completed_tasks}/{} · {} 个需修复",
+                    plan.tasks.len(),
+                    failed.len()
+                )
+            };
+            update_snapshot(shared, app, job_id, |snapshot| {
+                snapshot.message = message;
+                snapshot.progress = snapshot.progress.max(progress);
+            });
+        }
+    }
+    Ok(failed)
+}
+
+async fn verify_materialized_files(
+    plan: InstallPlan,
+    resource_checks: Vec<(PathBuf, String)>,
+    installed_native_files: Option<u64>,
+) -> Result<Option<u64>, String> {
+    tokio::task::spawn_blocking(move || {
+        verify_client_copy(&plan)?;
+        verify_resources(&resource_checks)?;
+        verify_natives(&plan, installed_native_files)
+    })
+    .await
+    .map_err(|error| format!("校验原生库与资源后台任务失败：{error}"))?
 }
 
 fn resolve_game_directory(instance: &ManagedInstance) -> Result<PathBuf, String> {
@@ -993,6 +2198,9 @@ async fn ensure_logging_config(
         .await
         .map_err(|error| match error {
             DownloadError::Failed(message) => format!("下载 Mojang 日志配置失败：{message}"),
+            DownloadError::TimedOut(message) => {
+                format!("下载 Mojang 日志配置超时：{message}")
+            }
             DownloadError::Cancelled | DownloadError::Stopped => {
                 "下载 Mojang 日志配置已取消".to_string()
             }
@@ -1029,6 +2237,29 @@ fn canonical_within(path: &Path, root: &Path, label: &str) -> Result<PathBuf, St
     Ok(canonical)
 }
 
+fn planned_path_within(path: &Path, root: &Path, label: &str) -> Result<(), String> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+        || !path.starts_with(root)
+    {
+        return Err(format!("{label}路径越出实例或共享目录：{}", path.display()));
+    }
+    let mut ancestor = path;
+    while !ancestor.exists() {
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| format!("{label}路径没有可用父目录：{}", path.display()))?;
+    }
+    let canonical_ancestor = ancestor
+        .canonicalize()
+        .map_err(|error| format!("无法解析{label}路径 {}：{error}", ancestor.display()))?;
+    if !canonical_ancestor.starts_with(root) {
+        return Err(format!("{label}路径越出实例或共享目录：{}", path.display()));
+    }
+    Ok(())
+}
+
 fn validate_plan_paths(
     plan: &InstallPlan,
     shared_root: &Path,
@@ -1038,19 +2269,27 @@ fn validate_plan_paths(
     if plan.version_id.trim().is_empty() || plan.version_type.trim().is_empty() {
         return Err("安装计划缺少版本标识或版本类型".to_string());
     }
-    canonical_within(&plan.client_shared_path, shared_root, "共享客户端 JAR")?;
-    canonical_within(&plan.client_instance_path, game_root, "实例客户端 JAR")?;
-    canonical_within(&plan.natives_directory, game_root, "原生库目录")?;
+    planned_path_within(&plan.client_shared_path, shared_root, "共享客户端 JAR")?;
+    planned_path_within(&plan.client_instance_path, game_root, "实例客户端 JAR")?;
+    planned_path_within(&plan.natives_directory, game_root, "原生库目录")?;
     let planned_json =
         canonical_within(&plan.version_json_instance_path, game_root, "计划版本 JSON")?;
-    if planned_json != version_json_path {
+    let expected_json = canonical_within(version_json_path, game_root, "实例版本 JSON")?;
+    if planned_json != expected_json {
         return Err("版本 JSON 路径与官方安装计划不一致".to_string());
     }
     for task in &plan.tasks {
-        canonical_within(&task.destination, shared_root, "共享依赖文件")?;
+        planned_path_within(&task.destination, shared_root, "共享依赖文件")?;
     }
     for archive in &plan.native_archives {
-        canonical_within(&archive.archive_path, shared_root, "原生库压缩包")?;
+        planned_path_within(&archive.archive_path, shared_root, "原生库压缩包")?;
+    }
+    for copy in &plan.resource_copies {
+        if copy.destination_root.starts_with(shared_root) {
+            planned_path_within(&copy.destination_root, shared_root, "共享虚拟资源目录")?;
+        } else {
+            planned_path_within(&copy.destination_root, game_root, "实例资源目录")?;
+        }
     }
     Ok(())
 }
@@ -1118,31 +2357,15 @@ fn build_resource_checks(
             return Err(format!("旧版资源校验值无效：{}", copy.logical_name));
         }
         checks.push((
-            safe_join(Path::new("__RESOURCES_PLACEHOLDER__"), &copy.logical_name)?,
+            safe_join(&copy.destination_root, &copy.logical_name)?,
             expected_hash,
         ));
     }
     Ok(checks)
 }
 
-fn verify_resources(plan: &InstallPlan, checks: &[(PathBuf, String)]) -> Result<(), String> {
-    let Some(game_directory) = plan
-        .client_instance_path
-        .parent()
-        .and_then(|path| path.parent())
-        .and_then(|path| path.parent())
-    else {
-        return Err("无法确定实例游戏目录".to_string());
-    };
-    let resources_root = game_directory.join("resources");
-    for (placeholder_path, expected_hash) in checks {
-        let relative = placeholder_path
-            .strip_prefix("__RESOURCES_PLACEHOLDER__")
-            .map_err(|_| "旧版资源相对路径无效".to_string())?;
-        let destination = safe_join(
-            &resources_root,
-            &relative.to_string_lossy().replace('\\', "/"),
-        )?;
+fn verify_resources(checks: &[(PathBuf, String)]) -> Result<(), String> {
+    for (destination, expected_hash) in checks {
         verify_file(&destination, expected_hash, 0, "旧版资源文件")?;
     }
     Ok(())
@@ -1189,6 +2412,27 @@ fn verify_natives(
         }
     }
     let actual = collect_relative_files(&plan.natives_directory)?;
+    if actual.len() != expected.len() {
+        let mut unexpected = actual
+            .keys()
+            .filter(|relative| !expected.contains_key(*relative))
+            .map(|relative| relative.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        unexpected.sort();
+        let detail = if unexpected.is_empty() {
+            "文件数量不一致".to_string()
+        } else {
+            format!(
+                "包含非预期文件：{}",
+                unexpected
+                    .into_iter()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Err(format!("实例原生库目录校验失败：{detail}"));
+    }
     for (relative, expected_path) in &expected {
         let actual_path = actual
             .get(relative)
@@ -1256,9 +2500,11 @@ fn build_launch_spec(
         .ok_or_else(|| "版本 JSON 缺少 mainClass".to_string())?;
     let game_directory = resolve_game_directory(instance)?;
     let shared_assets = shared_root.join("assets");
-    let legacy_assets =
-        preparation.asset_index.map_to_resources || preparation.asset_index.virtual_assets;
-    let game_assets = if legacy_assets {
+    let game_assets = if preparation.asset_index.virtual_assets {
+        shared_assets
+            .join("virtual")
+            .join(storage_segment(&preparation.asset_index.id))
+    } else if preparation.asset_index.map_to_resources {
         game_directory.join("resources")
     } else {
         shared_assets.clone()
@@ -1307,12 +2553,15 @@ fn build_launch_spec(
         preparation.logging_config.as_ref(),
     )?;
     let game_arguments = build_game_arguments(&plan.resolved_json, target, &values)?;
-    let mut arguments = jvm_arguments;
+    let mut arguments = jvm_arguments.clone();
     arguments.push(main_class.to_string());
-    arguments.extend(game_arguments);
+    arguments.extend(game_arguments.iter().cloned());
     Ok(LaunchSpec {
         executable: java_executable,
         arguments,
+        jvm_arguments,
+        main_class: main_class.to_string(),
+        game_arguments,
         working_directory: PathBuf::from(path_for_command(&game_directory)),
     })
 }
@@ -1577,7 +2826,206 @@ fn substitute_placeholders(
     Ok(result)
 }
 
+struct ProcessArguments {
+    arguments: Vec<String>,
+    argfile_path: Option<PathBuf>,
+}
+
+fn prepare_process_arguments(
+    shared_root: &Path,
+    job_id: &str,
+    launch: &LaunchSpec,
+    java_major_version: u32,
+    secrets: &[String],
+) -> Result<ProcessArguments, String> {
+    let executable = launch.executable.to_string_lossy();
+    if !cfg!(windows)
+        || windows_command_line_units(&executable, &launch.arguments) <= WINDOWS_COMMAND_LINE_LIMIT
+    {
+        return Ok(ProcessArguments {
+            arguments: launch.arguments.clone(),
+            argfile_path: None,
+        });
+    }
+    if java_major_version < 9 {
+        return Err(format!(
+            "Windows 启动命令行超过 {WINDOWS_COMMAND_LINE_LIMIT} 字符限制，当前 Java {java_major_version} 不支持 @argfile；请改用 Java 9 或更新版本，或缩短依赖路径"
+        ));
+    }
+    if launch.jvm_arguments.iter().any(|argument| {
+        secrets
+            .iter()
+            .any(|secret| !secret.is_empty() && argument.contains(secret))
+    }) {
+        return Err("JVM 参数中包含认证凭据，为避免写入临时文件，已拒绝生成 @argfile".to_string());
+    }
+
+    let argfile_path = argfile_path_for_job(shared_root, job_id);
+    let argfile_argument = format!("@{}", path_for_command(&argfile_path));
+    let mut arguments = Vec::with_capacity(launch.game_arguments.len() + 2);
+    arguments.push(argfile_argument);
+    arguments.push(launch.main_class.clone());
+    arguments.extend(launch.game_arguments.iter().cloned());
+    let direct_units = windows_command_line_units(&executable, &arguments);
+    if direct_units > WINDOWS_COMMAND_LINE_LIMIT {
+        return Err(format!(
+            "即使使用 Java @argfile，Minecraft 主类与游戏参数仍超过 Windows {WINDOWS_COMMAND_LINE_LIMIT} 字符限制"
+        ));
+    }
+
+    let text = format_java_argfile(&launch.jvm_arguments)?;
+    let bytes = encode_java_argfile(&text, java_major_version)?;
+    write_atomic_bytes(&argfile_path, &bytes)?;
+    Ok(ProcessArguments {
+        arguments,
+        argfile_path: Some(argfile_path),
+    })
+}
+
+fn argfile_path_for_job(shared_root: &Path, job_id: &str) -> PathBuf {
+    shared_root
+        .join(LAUNCH_ARGUMENT_DIRECTORY)
+        .join(format!("{job_id}.args"))
+}
+
+fn windows_command_line_units(executable: &str, arguments: &[String]) -> usize {
+    let mut units = windows_quoted_argument_units(executable);
+    for argument in arguments {
+        units = units
+            .saturating_add(1)
+            .saturating_add(windows_quoted_argument_units(argument));
+    }
+    units
+}
+
+fn windows_quoted_argument_units(argument: &str) -> usize {
+    let needs_quotes = argument.is_empty()
+        || argument.encode_utf16().any(|unit| {
+            unit == u16::from(b' ') || unit == u16::from(b'\t') || unit == u16::from(b'"')
+        });
+    if !needs_quotes {
+        return argument.encode_utf16().count();
+    }
+    let mut units = 2_usize;
+    let mut backslashes = 0_usize;
+    for unit in argument.encode_utf16() {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+        } else if unit == u16::from(b'"') {
+            units = units
+                .saturating_add(backslashes.saturating_mul(2))
+                .saturating_add(2);
+            backslashes = 0;
+        } else {
+            units = units.saturating_add(backslashes).saturating_add(1);
+            backslashes = 0;
+        }
+    }
+    units.saturating_add(backslashes.saturating_mul(2))
+}
+
+fn format_java_argfile(arguments: &[String]) -> Result<String, String> {
+    let mut text = String::new();
+    for argument in arguments {
+        if argument
+            .chars()
+            .any(|character| matches!(character, '\0' | '\r' | '\n'))
+        {
+            return Err("JVM 参数包含无法安全写入 @argfile 的控制字符".to_string());
+        }
+        text.push('"');
+        for character in argument.chars() {
+            match character {
+                '\\' => text.push_str("\\\\"),
+                '"' => text.push_str("\\\""),
+                _ => text.push(character),
+            }
+        }
+        text.push_str("\"\r\n");
+    }
+    Ok(text)
+}
+
+fn encode_java_argfile(text: &str, java_major_version: u32) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    if java_major_version < 18 {
+        const CP_ACP: u32 = 0;
+        const WC_NO_BEST_FIT_CHARS: u32 = 0x0000_0400;
+        let wide = text.encode_utf16().collect::<Vec<_>>();
+        let mut used_default = 0_i32;
+        let required = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                WC_NO_BEST_FIT_CHARS,
+                wide.as_ptr(),
+                wide.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &mut used_default,
+            )
+        };
+        if required <= 0 {
+            return Err("无法按 Windows 系统编码生成 Java @argfile".to_string());
+        }
+        let mut bytes = vec![0_u8; required as usize];
+        let mut used_default = 0_i32;
+        let written = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                WC_NO_BEST_FIT_CHARS,
+                wide.as_ptr(),
+                wide.len() as i32,
+                bytes.as_mut_ptr(),
+                bytes.len() as i32,
+                std::ptr::null(),
+                &mut used_default,
+            )
+        };
+        if written <= 0 || used_default != 0 {
+            return Err(
+                "JVM 参数包含当前系统代码页无法表示的字符，无法安全生成 Java 9–17 @argfile"
+                    .to_string(),
+            );
+        }
+        bytes.truncate(written as usize);
+        return Ok(bytes);
+    }
+    let _ = java_major_version;
+    Ok(text.as_bytes().to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn spawn_tracked_process(
+    shared: Arc<GameShared>,
+    app: Option<AppHandle>,
+    job_id: String,
+    instance_id: String,
+    instance_name: String,
+    version_id: String,
+    command: Command,
+    secrets: Arc<Vec<String>>,
+    argfile_path: Option<PathBuf>,
+    game_directory: PathBuf,
+) -> Result<GameLaunchSnapshot, String> {
+    spawn_tracked_process_with_persistence(
+        shared,
+        app,
+        job_id,
+        instance_id,
+        instance_name,
+        version_id,
+        command,
+        secrets,
+        argfile_path,
+        game_directory,
+        persist_session_record,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_tracked_process_with_persistence<F>(
     shared: Arc<GameShared>,
     app: Option<AppHandle>,
     job_id: String,
@@ -1586,15 +3034,60 @@ async fn spawn_tracked_process(
     version_id: String,
     mut command: Command,
     secrets: Arc<Vec<String>>,
-) -> Result<GameLaunchSnapshot, String> {
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动 Java 进程：{error}"))?;
+    argfile_path: Option<PathBuf>,
+    game_directory: PathBuf,
+    persist_before_resume: F,
+) -> Result<GameLaunchSnapshot, String>
+where
+    F: FnOnce(&GameShared, &PersistedGameSession) -> Result<(), String>,
+{
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(path) = argfile_path.as_deref() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(format!("无法启动 Java 进程：{error}"));
+        }
+    };
     let pid = child.id();
+    let (process_identity, attached_process) = match attach_spawned_process(pid) {
+        Ok(attachment) => attachment,
+        Err(error) => {
+            let cleanup_error = terminate_spawned_process(child, None).await.err();
+            if let Some(path) = argfile_path.as_deref() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(join_cleanup_error(
+                format!("无法验证新启动的游戏进程：{error}"),
+                cleanup_error,
+            ));
+        }
+    };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let started_at = now_millis();
     let (stop_sender, stop_receiver) = oneshot::channel();
+    let (previous_snapshot, previous_process_identity, previous_game_directory) = {
+        let state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state.snapshot.clone(),
+            state.process_identity.clone(),
+            state.game_directory.clone(),
+        )
+    };
+    let session_log_path = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.session_log_path.clone());
     let snapshot = GameLaunchSnapshot {
         job_id: job_id.clone(),
         instance_id,
@@ -1609,15 +3102,64 @@ async fn spawn_tracked_process(
         duration_ms: None,
         exit_code: None,
         error: None,
+        diagnosis: None,
+        session_log_path,
         updated_at: started_at,
     };
-    {
+    let persist_result = {
         let mut state = shared
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.snapshot = Some(snapshot.clone());
-        state.stop_sender = Some(stop_sender);
+        state.process_identity = process_identity.clone();
+        state.game_directory = Some(game_directory.clone());
+        let result = persisted_session_from_state(&state)
+            .ok_or_else(|| "生成游戏会话记录失败".to_string())
+            .and_then(|record| persist_before_resume(&shared, &record));
+        if result.is_ok() {
+            state.stop_sender = Some(stop_sender);
+        } else {
+            state.snapshot = previous_snapshot.clone();
+            state.process_identity = previous_process_identity.clone();
+            state.game_directory = previous_game_directory.clone();
+        }
+        result
+    };
+    if let Err(error) = persist_result {
+        let cleanup_error = terminate_spawned_process(child, attached_process)
+            .await
+            .err();
+        if let Some(path) = argfile_path.as_deref() {
+            let _ = fs::remove_file(path);
+        }
+        return Err(join_cleanup_error(
+            format!("保存游戏会话失败：{error}"),
+            cleanup_error,
+        ));
+    }
+    if let Err(error) = resume_spawned_process(attached_process.as_ref()) {
+        {
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.snapshot = previous_snapshot;
+            state.stop_sender = None;
+            state.process_identity = previous_process_identity;
+            state.game_directory = previous_game_directory;
+            let _ = persist_state_record(&shared, &state);
+        }
+        let cleanup_error = terminate_spawned_process(child, attached_process)
+            .await
+            .err();
+        if let Some(path) = argfile_path.as_deref() {
+            let _ = fs::remove_file(path);
+        }
+        return Err(join_cleanup_error(
+            format!("恢复新启动的游戏进程失败：{error}"),
+            cleanup_error,
+        ));
     }
     emit_snapshot(app.as_ref(), &snapshot);
     append_log(
@@ -1664,6 +3206,8 @@ async fn spawn_tracked_process(
             stdout_task,
             stderr_task,
             secrets,
+            argfile_path,
+            game_directory.clone(),
         )
         .await;
     });
@@ -1741,6 +3285,37 @@ fn decode_process_line(bytes: &[u8]) -> String {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+
+    fn GetLastError() -> u32;
+
+    fn CloseHandle(handle: *mut c_void) -> i32;
+
+    fn GetProcessTimes(
+        process: *mut c_void,
+        creation_time: *mut FileTime,
+        exit_time: *mut FileTime,
+        kernel_time: *mut FileTime,
+        user_time: *mut FileTime,
+    ) -> i32;
+
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+
+    fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+
+    fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+
+    fn WideCharToMultiByte(
+        code_page: u32,
+        flags: u32,
+        wide_char_str: *const u16,
+        wide_char: i32,
+        multi_byte_str: *mut u8,
+        multi_byte: i32,
+        default_char: *const u8,
+        used_default_char: *mut i32,
+    ) -> i32;
+
     fn MultiByteToWideChar(
         code_page: u32,
         flags: u32,
@@ -1749,6 +3324,808 @@ unsafe extern "system" {
         wide_char_str: *mut u16,
         wide_char: i32,
     ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtResumeProcess(process_handle: *mut c_void) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low_date_time: u32,
+    high_date_time: u32,
+}
+
+#[cfg(windows)]
+const PROCESS_TERMINATE: u32 = 0x0001;
+#[cfg(windows)]
+const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+#[cfg(windows)]
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+#[cfg(windows)]
+const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+#[cfg(windows)]
+const ERROR_ACCESS_DENIED: u32 = 5;
+#[cfg(windows)]
+const ERROR_INVALID_PARAMETER: u32 = 87;
+#[cfg(windows)]
+const WAIT_OBJECT_0: u32 = 0;
+#[cfg(windows)]
+const WAIT_TIMEOUT: u32 = 0x102;
+#[cfg(windows)]
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+#[cfg(windows)]
+const RECOVERY_PROCESS_ACCESS: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+#[cfg(windows)]
+const TERMINATE_PROCESS_ACCESS: u32 = RECOVERY_PROCESS_ACCESS | PROCESS_TERMINATE;
+#[cfg(windows)]
+const LAUNCH_PROCESS_ACCESS: u32 =
+    TERMINATE_PROCESS_ACCESS | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessOpenError {
+    Exited,
+    AccessDenied,
+    Other(u32),
+}
+
+#[cfg(windows)]
+fn classify_process_open_error(code: u32) -> ProcessOpenError {
+    match code {
+        ERROR_INVALID_PARAMETER => ProcessOpenError::Exited,
+        ERROR_ACCESS_DENIED => ProcessOpenError::AccessDenied,
+        other => ProcessOpenError::Other(other),
+    }
+}
+
+#[derive(Debug)]
+enum ProcessProbe {
+    Running(AttachedProcess),
+    Exited(Option<ProcessExit>),
+    Reused,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminateOutcome {
+    Requested,
+    AlreadyExitedOrReused,
+    PermissionDenied,
+    Failed(String),
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct AttachedProcess {
+    handle: *mut c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for AttachedProcess {}
+
+#[cfg(windows)]
+impl Drop for AttachedProcess {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn last_windows_error() -> u32 {
+    unsafe { GetLastError() }
+}
+
+#[cfg(windows)]
+fn open_process_handle(pid: u32, desired_access: u32) -> Result<AttachedProcess, ProcessOpenError> {
+    let handle = unsafe { OpenProcess(desired_access, 0, pid) };
+    if handle.is_null() {
+        return Err(classify_process_open_error(last_windows_error()));
+    }
+    Ok(AttachedProcess { handle })
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+fn process_creation_time(pid: u32) -> Option<u64> {
+    open_process_handle(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+        .ok()?
+        .creation_time()
+        .ok()
+}
+
+#[cfg(not(windows))]
+fn process_creation_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+impl AttachedProcess {
+    fn resume(&self) -> Result<(), String> {
+        let status = unsafe { NtResumeProcess(self.handle) };
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "系统拒绝恢复游戏进程（NTSTATUS 0x{:08X}）",
+                status as u32
+            ))
+        }
+    }
+
+    fn creation_time(&self) -> Result<u64, u32> {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let success = unsafe {
+            GetProcessTimes(
+                self.handle,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if success == 0 {
+            return Err(last_windows_error());
+        }
+        Ok(((creation.high_date_time as u64) << 32) | creation.low_date_time as u64)
+    }
+
+    fn has_exited(&self) -> Result<bool, String> {
+        let result = unsafe { WaitForSingleObject(self.handle, 0) };
+        if result == WAIT_TIMEOUT {
+            Ok(false)
+        } else if result == WAIT_OBJECT_0 {
+            Ok(true)
+        } else if result == WAIT_FAILED {
+            Err(format!(
+                "等待原游戏进程失败（Windows 错误码 {}）",
+                last_windows_error()
+            ))
+        } else {
+            Err(format!("等待原游戏进程失败（系统状态 {result}）"))
+        }
+    }
+
+    fn terminate(&self) -> Result<(), u32> {
+        let result = unsafe { TerminateProcess(self.handle, 1) };
+        if result == 0 {
+            Err(last_windows_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn exit_info(&self) -> Result<ProcessExit, String> {
+        let mut code = 0_u32;
+        let result = unsafe { GetExitCodeProcess(self.handle, &mut code) };
+        if result == 0 {
+            return Err("无法读取恢复进程的退出码".to_string());
+        }
+        Ok(ProcessExit {
+            code: Some(code as i32),
+            success: code == 0,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn attach_spawned_process(
+    pid: Option<u32>,
+) -> Result<(Option<ProcessIdentity>, Option<AttachedProcess>), String> {
+    let pid = pid.ok_or_else(|| "系统没有返回新进程 PID".to_string())?;
+    let process = open_process_handle(pid, LAUNCH_PROCESS_ACCESS).map_err(|error| match error {
+        ProcessOpenError::Exited => "新进程在身份校验前已退出".to_string(),
+        ProcessOpenError::AccessDenied => {
+            "系统拒绝获取新进程的控制句柄，无法安全恢复或清理该进程".to_string()
+        }
+        ProcessOpenError::Other(code) => {
+            format!("无法获取新进程的控制句柄（Windows 错误码 {code}）")
+        }
+    })?;
+    let created_at = process
+        .creation_time()
+        .map_err(|code| format!("无法读取新进程创建时间（Windows 错误码 {code}）"))?;
+    if created_at == 0 {
+        return Err("新进程创建时间为空，无法建立可验证的进程身份".to_string());
+    }
+    Ok((Some(ProcessIdentity { pid, created_at }), Some(process)))
+}
+
+#[cfg(not(windows))]
+fn attach_spawned_process(
+    pid: Option<u32>,
+) -> Result<(Option<ProcessIdentity>, Option<AttachedProcess>), String> {
+    Ok((
+        pid.and_then(|pid| {
+            process_creation_time(pid).map(|created_at| ProcessIdentity { pid, created_at })
+        }),
+        None,
+    ))
+}
+
+#[cfg(windows)]
+fn resume_spawned_process(process: Option<&AttachedProcess>) -> Result<(), String> {
+    process
+        .ok_or_else(|| "缺少新进程的控制句柄，无法安全恢复运行".to_string())?
+        .resume()
+}
+
+#[cfg(not(windows))]
+fn resume_spawned_process(_process: Option<&AttachedProcess>) -> Result<(), String> {
+    Ok(())
+}
+
+fn join_cleanup_error(primary: String, cleanup: Option<String>) -> String {
+    match cleanup {
+        Some(error) => format!("{primary}；新进程清理失败：{error}"),
+        None => primary,
+    }
+}
+
+async fn terminate_spawned_process(
+    mut child: Child,
+    process: Option<AttachedProcess>,
+) -> Result<(), String> {
+    let mut termination_error = None;
+    let terminated_by_handle = match process.as_ref() {
+        Some(process) => match process.terminate() {
+            Ok(()) => true,
+            Err(code) => {
+                termination_error = Some(format!("TerminateProcess 失败（Windows 错误码 {code}）"));
+                false
+            }
+        },
+        None => false,
+    };
+    drop(process);
+    if !terminated_by_handle {
+        if let Err(error) = child.start_kill() {
+            let message = format!("无法请求终止新进程：{error}");
+            return Err(match termination_error {
+                Some(previous) => format!("{previous}；{message}"),
+                None => message,
+            });
+        }
+    }
+    match tokio::time::timeout(STOP_GRACE, child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!("等待新进程退出失败：{error}")),
+        Err(_) => {
+            let _ = child.start_kill();
+            match tokio::time::timeout(STOP_GRACE, child.wait()).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(format!("等待新进程退出失败：{error}")),
+                Err(_) => Err("终止新进程后等待其退出超时".to_string()),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn probe_attached_process(identity: &ProcessIdentity) -> ProcessProbe {
+    if identity.pid == 0 || identity.created_at == 0 {
+        return ProcessProbe::Unknown(
+            "持久化记录缺少可验证的进程身份，无法确认原游戏进程状态".to_string(),
+        );
+    }
+    let process = match open_process_handle(identity.pid, RECOVERY_PROCESS_ACCESS) {
+        Ok(process) => process,
+        Err(ProcessOpenError::Exited) => return ProcessProbe::Exited(None),
+        Err(ProcessOpenError::AccessDenied) => {
+            return ProcessProbe::Unknown(
+                "暂时无法查询 Minecraft 进程状态：系统拒绝访问（该进程可能由管理员启动）。LUMEN 将保持实例锁定并持续重试；如需停止，请在任务管理器中结束对应 Java 进程。"
+                    .to_string(),
+            )
+        }
+        Err(ProcessOpenError::Other(code)) => {
+            return ProcessProbe::Unknown(format!(
+                "暂时无法查询 Minecraft 进程状态（Windows 错误码 {code}）。LUMEN 将保持实例锁定并持续重试"
+            ))
+        }
+    };
+    let created_at = match process.creation_time() {
+        Ok(created_at) => created_at,
+        Err(code) if code == ERROR_ACCESS_DENIED => {
+            return ProcessProbe::Unknown(
+                "暂时无法读取 Minecraft 进程创建时间：系统拒绝访问。LUMEN 将保持实例锁定并持续重试"
+                    .to_string(),
+            )
+        }
+        Err(code) => {
+            return ProcessProbe::Unknown(format!(
+                "暂时无法读取 Minecraft 进程创建时间（Windows 错误码 {code}）。LUMEN 将保持实例锁定并持续重试"
+            ))
+        }
+    };
+    if created_at != identity.created_at {
+        return ProcessProbe::Reused;
+    }
+    match process.has_exited() {
+        Ok(true) => ProcessProbe::Exited(process.exit_info().ok()),
+        Ok(false) => ProcessProbe::Running(process),
+        Err(error) => ProcessProbe::Unknown(format!(
+            "暂时无法确认 Minecraft 进程状态：{error}。LUMEN 将保持实例锁定并持续重试"
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn terminate_recovered_process(identity: &ProcessIdentity) -> TerminateOutcome {
+    if identity.pid == 0 || identity.created_at == 0 {
+        return TerminateOutcome::Failed(
+            "持久化记录缺少可验证的进程身份，无法安全结束原游戏进程".to_string(),
+        );
+    }
+    let process = match open_process_handle(identity.pid, TERMINATE_PROCESS_ACCESS) {
+        Ok(process) => process,
+        Err(ProcessOpenError::Exited) => return TerminateOutcome::AlreadyExitedOrReused,
+        Err(ProcessOpenError::AccessDenied) => return TerminateOutcome::PermissionDenied,
+        Err(ProcessOpenError::Other(code)) => {
+            return TerminateOutcome::Failed(format!(
+                "无法申请结束 Minecraft 进程（Windows 错误码 {code}）"
+            ))
+        }
+    };
+    let created_at = match process.creation_time() {
+        Ok(created_at) => created_at,
+        Err(code) if code == ERROR_ACCESS_DENIED => return TerminateOutcome::PermissionDenied,
+        Err(code) => {
+            return TerminateOutcome::Failed(format!(
+                "无法校验 Minecraft 进程创建时间（Windows 错误码 {code}）"
+            ))
+        }
+    };
+    if created_at != identity.created_at {
+        return TerminateOutcome::AlreadyExitedOrReused;
+    }
+    match process.has_exited() {
+        Ok(true) => return TerminateOutcome::AlreadyExitedOrReused,
+        Ok(false) => {}
+        Err(error) => {
+            return TerminateOutcome::Failed(format!("无法确认 Minecraft 进程状态：{error}"))
+        }
+    }
+    match process.terminate() {
+        Ok(()) => TerminateOutcome::Requested,
+        Err(code) if code == ERROR_ACCESS_DENIED => TerminateOutcome::PermissionDenied,
+        Err(code) => TerminateOutcome::Failed(format!(
+            "系统拒绝结束 Minecraft 进程（Windows 错误码 {code}）"
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Debug)]
+struct AttachedProcess;
+
+#[cfg(not(windows))]
+impl AttachedProcess {
+    fn has_exited(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn terminate(&self) -> Result<(), u32> {
+        Err(1)
+    }
+
+    fn exit_info(&self) -> Result<ProcessExit, String> {
+        Err("当前平台不支持恢复外部游戏进程".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_attached_process(identity: &ProcessIdentity) -> ProcessProbe {
+    if identity.pid == 0 || identity.created_at == 0 {
+        ProcessProbe::Unknown("持久化记录缺少可验证的进程身份，无法确认原游戏进程状态".to_string())
+    } else {
+        ProcessProbe::Exited(None)
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate_recovered_process(_identity: &ProcessIdentity) -> TerminateOutcome {
+    TerminateOutcome::Failed("当前平台不支持恢复外部游戏进程".to_string())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcessExit {
+    code: Option<i32>,
+    success: bool,
+}
+
+fn start_recovery_monitor(shared: Arc<GameShared>, app: Option<AppHandle>) {
+    start_recovery_monitor_with_probe(
+        shared,
+        app,
+        probe_attached_process,
+        terminate_recovered_process,
+    );
+}
+
+fn start_recovery_monitor_with_probe<P, T>(
+    shared: Arc<GameShared>,
+    app: Option<AppHandle>,
+    probe: P,
+    terminate: T,
+) where
+    P: FnMut(&ProcessIdentity) -> ProcessProbe + Send + 'static,
+    T: FnMut(&ProcessIdentity) -> TerminateOutcome + Send + 'static,
+{
+    let (snapshot, identity, game_directory) = {
+        let state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state.snapshot.clone(),
+            state.process_identity.clone(),
+            state.game_directory.clone(),
+        )
+    };
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    if !is_active_status(&snapshot.status) {
+        return;
+    }
+    let Some(identity) = identity else {
+        return;
+    };
+    let Some(game_directory) = game_directory else {
+        return;
+    };
+    let (stop_sender, stop_receiver) = oneshot::channel();
+    let started_at = snapshot.started_at.unwrap_or(snapshot.updated_at);
+    let job_id = snapshot.job_id.clone();
+    let stop_requested = {
+        let mut state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stop_sender = Some(stop_sender);
+        state
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.job_id == job_id && snapshot.status == "stopping")
+    };
+    let monitor_shared = shared.clone();
+    tauri::async_runtime::spawn(async move {
+        monitor_attached_process(
+            monitor_shared,
+            app,
+            probe,
+            terminate,
+            identity,
+            stop_receiver,
+            job_id,
+            started_at,
+            stop_requested,
+            game_directory,
+        )
+        .await;
+    });
+}
+
+fn report_recovery_problem(
+    shared: &Arc<GameShared>,
+    app: Option<&AppHandle>,
+    job_id: &str,
+    reported_problem: &mut Option<String>,
+    message: String,
+) {
+    if reported_problem.as_deref() == Some(message.as_str()) {
+        return;
+    }
+    append_log(shared, app, job_id, "launcher", &message, &[]);
+    let snapshot_message = message.clone();
+    update_snapshot(shared, app, job_id, |snapshot| {
+        snapshot.message = snapshot_message;
+    });
+    *reported_problem = Some(message);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn monitor_attached_process<P, T>(
+    shared: Arc<GameShared>,
+    app: Option<AppHandle>,
+    mut probe: P,
+    mut terminate: T,
+    identity: ProcessIdentity,
+    mut stop_receiver: oneshot::Receiver<()>,
+    job_id: String,
+    started_at: u64,
+    mut stop_requested: bool,
+    game_directory: PathBuf,
+) where
+    P: FnMut(&ProcessIdentity) -> ProcessProbe,
+    T: FnMut(&ProcessIdentity) -> TerminateOutcome,
+{
+    let secrets = Arc::new(Vec::<String>::new());
+    let mut attached: Option<AttachedProcess> = None;
+    let mut announced_stop = false;
+    let mut termination_attempted_at: Option<Instant> = None;
+    let mut termination_notice_sent = false;
+    let mut reported_problem: Option<String> = None;
+    let mut stop_failure_message: Option<String> = None;
+    let exit = loop {
+        if stop_requested && !announced_stop {
+            announced_stop = true;
+            append_log(
+                &shared,
+                app.as_ref(),
+                &job_id,
+                "launcher",
+                "收到停止请求，正在结束 Minecraft 进程",
+                &secrets,
+            );
+            update_snapshot(&shared, app.as_ref(), &job_id, |snapshot| {
+                snapshot.status = "stopping".to_string();
+                snapshot.message = "正在结束 Minecraft 游戏进程…".to_string();
+            });
+        }
+
+        if attached.is_none() {
+            match probe(&identity) {
+                ProcessProbe::Running(process) => {
+                    attached = Some(process);
+                    if stop_failure_message.is_none() && reported_problem.take().is_some() {
+                        let message = if stop_requested {
+                            "已重新连接 Minecraft 进程，正在等待其退出"
+                        } else {
+                            "已重新连接 Minecraft 进程，正在继续监控运行状态"
+                        };
+                        append_log(
+                            &shared,
+                            app.as_ref(),
+                            &job_id,
+                            "launcher",
+                            message,
+                            &secrets,
+                        );
+                        update_snapshot(&shared, app.as_ref(), &job_id, |snapshot| {
+                            snapshot.message = message.to_string();
+                        });
+                    }
+                }
+                ProcessProbe::Exited(exit) => {
+                    if !stop_requested && stop_receiver.try_recv().is_ok() {
+                        stop_requested = true;
+                    }
+                    break exit.ok_or_else(|| "原游戏进程已结束，无法读取退出码".to_string());
+                }
+                ProcessProbe::Reused => {
+                    if !stop_requested && stop_receiver.try_recv().is_ok() {
+                        stop_requested = true;
+                    }
+                    break Err("PID 已被其他进程复用，原游戏进程已结束".to_string());
+                }
+                ProcessProbe::Unknown(error) => {
+                    if stop_failure_message.is_none() {
+                        report_recovery_problem(
+                            &shared,
+                            app.as_ref(),
+                            &job_id,
+                            &mut reported_problem,
+                            error,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(process) = attached.as_ref() {
+            match process.has_exited() {
+                Ok(true) => {
+                    if !stop_requested && stop_receiver.try_recv().is_ok() {
+                        stop_requested = true;
+                    }
+                    break process.exit_info();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    attached = None;
+                    if stop_failure_message.is_none() {
+                        report_recovery_problem(
+                            &shared,
+                            app.as_ref(),
+                            &job_id,
+                            &mut reported_problem,
+                            format!(
+                                "暂时无法确认 Minecraft 进程状态：{error}。LUMEN 将保持实例锁定并持续重试"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        if stop_requested
+            && termination_attempted_at
+                .is_none_or(|attempted_at| attempted_at.elapsed() >= STOP_GRACE)
+        {
+            termination_attempted_at = Some(Instant::now());
+            match terminate(&identity) {
+                TerminateOutcome::Requested => {
+                    let recovered_from_failure = stop_failure_message.take().is_some();
+                    if !termination_notice_sent || recovered_from_failure {
+                        termination_notice_sent = true;
+                        append_log(
+                            &shared,
+                            app.as_ref(),
+                            &job_id,
+                            "launcher",
+                            "已向系统申请结束 Minecraft 进程，正在等待确认退出",
+                            &secrets,
+                        );
+                        update_snapshot(&shared, app.as_ref(), &job_id, |snapshot| {
+                            snapshot.status = "stopping".to_string();
+                            snapshot.message =
+                                "已请求系统结束 Minecraft 进程，正在等待退出确认…".to_string();
+                        });
+                    }
+                    reported_problem = None;
+                }
+                TerminateOutcome::AlreadyExitedOrReused => {
+                    attached = None;
+                }
+                TerminateOutcome::PermissionDenied => {
+                    let message = STOP_ACCESS_DENIED_MESSAGE.to_string();
+                    stop_failure_message = Some(message.clone());
+                    report_recovery_problem(
+                        &shared,
+                        app.as_ref(),
+                        &job_id,
+                        &mut reported_problem,
+                        message,
+                    );
+                }
+                TerminateOutcome::Failed(error) => {
+                    let message = format!(
+                        "无法结束 Minecraft 进程：{error}。请在任务管理器中确认并结束对应 Java 进程；LUMEN 将保持“正在停止”并继续重试。"
+                    );
+                    stop_failure_message = Some(message.clone());
+                    report_recovery_problem(
+                        &shared,
+                        app.as_ref(),
+                        &job_id,
+                        &mut reported_problem,
+                        message,
+                    );
+                }
+            }
+        }
+
+        let delay = if attached.is_some() {
+            Duration::from_millis(100)
+        } else {
+            RECOVERY_RETRY_INTERVAL
+        };
+        if !stop_requested {
+            tokio::select! {
+                result = &mut stop_receiver => {
+                    if result.is_ok() {
+                        stop_requested = true;
+                    }
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+        }
+    };
+    if !stop_requested && stop_receiver.try_recv().is_ok() {
+        stop_requested = true;
+    }
+    finish_monitored_process(
+        &shared,
+        app.as_ref(),
+        &job_id,
+        started_at,
+        exit,
+        stop_requested,
+        &secrets,
+        &game_directory,
+    );
+    let _ = fs::remove_file(argfile_path_for_job(&shared.shared_root, &job_id));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_monitored_process(
+    shared: &Arc<GameShared>,
+    app: Option<&AppHandle>,
+    job_id: &str,
+    started_at: u64,
+    exit: Result<ProcessExit, String>,
+    stop_requested: bool,
+    secrets: &[String],
+    game_directory: &Path,
+) {
+    let ended_at = now_millis();
+    let duration_ms = ended_at.saturating_sub(started_at);
+    let exit_code = exit.as_ref().ok().and_then(|value| value.code);
+    let (status, message, log_line, error) = if stop_requested {
+        (
+            "stopped",
+            "游戏已被用户停止".to_string(),
+            "Minecraft 进程已由用户停止".to_string(),
+            None,
+        )
+    } else {
+        match &exit {
+            Ok(value) if value.success => (
+                "normal_exit",
+                "Minecraft 已正常退出".to_string(),
+                "Minecraft 已正常退出（退出码 0）".to_string(),
+                None,
+            ),
+            Ok(value) => {
+                let code_text = value
+                    .code
+                    .map(|code| format!("退出码 {code}"))
+                    .unwrap_or_else(|| "进程被系统终止".to_string());
+                (
+                    "abnormal_exit",
+                    format!("Minecraft 异常退出（{code_text}）"),
+                    format!("Minecraft 异常退出：{code_text}"),
+                    Some("Minecraft 游戏进程异常退出".to_string()),
+                )
+            }
+            Err(error) => {
+                let detail = format!("无法读取 Minecraft 进程退出状态：{error}");
+                (
+                    "abnormal_exit",
+                    "无法读取 Minecraft 退出状态".to_string(),
+                    detail,
+                    Some("无法读取 Minecraft 进程退出状态".to_string()),
+                )
+            }
+        }
+    };
+    append_log(shared, app, job_id, "launcher", &log_line, secrets);
+    let log_path = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.session_log_path.clone())
+        .map(PathBuf::from);
+    let diagnosis = diagnose_terminal_session(
+        status,
+        exit_code,
+        error.as_deref(),
+        started_at,
+        Some(game_directory),
+        log_path.as_deref(),
+        &shared.storage_root,
+        job_id,
+        secrets,
+    );
+    update_snapshot(shared, app, job_id, |snapshot| {
+        snapshot.status = status.to_string();
+        snapshot.message = message;
+        snapshot.exit_code = exit_code;
+        snapshot.ended_at = Some(ended_at);
+        snapshot.duration_ms = Some(duration_ms);
+        snapshot.error = error;
+        snapshot.diagnosis = Some(diagnosis);
+    });
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.stop_sender = None;
+    state.process_identity = None;
+    let _ = persist_state_record(shared, &state);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1762,6 +4139,8 @@ async fn monitor_process(
     stdout_task: Option<tokio::task::JoinHandle<()>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     secrets: Arc<Vec<String>>,
+    argfile_path: Option<PathBuf>,
+    game_directory: PathBuf,
 ) {
     let mut stop_requested = false;
     let mut kill_sent_at: Option<Instant> = None;
@@ -1832,91 +4211,28 @@ async fn monitor_process(
 
     finish_reader_task(stdout_task).await;
     finish_reader_task(stderr_task).await;
-    let ended_at = now_millis();
-    let duration_ms = ended_at.saturating_sub(started_at);
-    match exit {
-        Ok(status) if stop_requested => {
-            append_log(
-                &shared,
-                app.as_ref(),
-                &job_id,
-                "launcher",
-                "Minecraft 进程已由用户停止",
-                &secrets,
-            );
-            update_snapshot(&shared, app.as_ref(), &job_id, |snapshot| {
-                snapshot.status = "stopped".to_string();
-                snapshot.message = "游戏已被用户停止".to_string();
-                snapshot.exit_code = status.code();
-                snapshot.ended_at = Some(ended_at);
-                snapshot.duration_ms = Some(duration_ms);
-                snapshot.error = None;
-            });
-        }
-        Ok(status) if status.success() => {
-            append_log(
-                &shared,
-                app.as_ref(),
-                &job_id,
-                "launcher",
-                "Minecraft 已正常退出（退出码 0）",
-                &secrets,
-            );
-            update_snapshot(&shared, app.as_ref(), &job_id, |snapshot| {
-                snapshot.status = "normal_exit".to_string();
-                snapshot.message = "Minecraft 已正常退出".to_string();
-                snapshot.exit_code = status.code();
-                snapshot.ended_at = Some(ended_at);
-                snapshot.duration_ms = Some(duration_ms);
-                snapshot.error = None;
-            });
-        }
-        Ok(status) => {
-            let code_text = status
-                .code()
-                .map(|code| format!("退出码 {code}"))
-                .unwrap_or_else(|| "进程被系统终止".to_string());
-            append_log(
-                &shared,
-                app.as_ref(),
-                &job_id,
-                "launcher",
-                &format!("Minecraft 异常退出：{code_text}"),
-                &secrets,
-            );
-            update_snapshot(&shared, app.as_ref(), &job_id, |snapshot| {
-                snapshot.status = "abnormal_exit".to_string();
-                snapshot.message = format!("Minecraft 异常退出（{code_text}）");
-                snapshot.exit_code = status.code();
-                snapshot.ended_at = Some(ended_at);
-                snapshot.duration_ms = Some(duration_ms);
-                snapshot.error = Some("Minecraft 游戏进程异常退出".to_string());
-            });
-        }
-        Err(error) => {
-            let message = format!("无法读取 Minecraft 进程退出状态：{error}");
-            append_log(
-                &shared,
-                app.as_ref(),
-                &job_id,
-                "launcher",
-                &message,
-                &secrets,
-            );
-            update_snapshot(&shared, app.as_ref(), &job_id, |snapshot| {
-                snapshot.status = "abnormal_exit".to_string();
-                snapshot.message = "无法读取 Minecraft 退出状态".to_string();
-                snapshot.ended_at = Some(ended_at);
-                snapshot.duration_ms = Some(duration_ms);
-                snapshot.error = Some(message.clone());
-            });
-        }
-    }
+    finish_monitored_process(
+        &shared,
+        app.as_ref(),
+        &job_id,
+        started_at,
+        exit.map(|status| ProcessExit {
+            code: status.code(),
+            success: status.success(),
+        }),
+        stop_requested,
+        &secrets,
+        &game_directory,
+    );
     let mut state = shared
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     state.stop_sender = None;
+    drop(state);
+    if let Some(path) = argfile_path {
+        let _ = fs::remove_file(path);
+    }
 }
 
 async fn finish_reader_task(task: Option<tokio::task::JoinHandle<()>>) {
@@ -1935,10 +4251,13 @@ async fn finish_reader_task(task: Option<tokio::task::JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instances::InstanceInput;
     use crate::vanilla::download::sha1_bytes;
     use serde_json::json;
-    use std::io::Write;
-    use std::sync::atomic::AtomicU64;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+    use std::thread;
 
     static NEXT_TEMP_ROOT: AtomicU64 = AtomicU64::new(0);
 
@@ -2098,6 +4417,135 @@ mod tests {
     }
 
     #[test]
+    fn java_argfile_quotes_paths_and_escapes_special_characters() {
+        let text = format_java_argfile(&[
+            r"-Dpath=C:\Users\Test User\minecraft".to_string(),
+            "-Dquote=a\"b".to_string(),
+        ])
+        .unwrap();
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r#""-Dpath=C:\\Users\\Test User\\minecraft""#);
+        assert_eq!(lines[1], r#""-Dquote=a\"b""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_java_21_command_uses_argfile_without_writing_access_token() {
+        let temp = TempRoot::new("argfile");
+        let token = "argfile-secret-token";
+        let classpath = "a".repeat(WINDOWS_COMMAND_LINE_LIMIT + 100);
+        let jvm_arguments = vec![
+            "-Xmx2G".to_string(),
+            "-cp".to_string(),
+            classpath,
+            "-Djava.library.path=C:\\natives".to_string(),
+        ];
+        let game_arguments = vec![
+            "--accessToken".to_string(),
+            token.to_string(),
+            "--clientId".to_string(),
+            String::new(),
+        ];
+        let mut arguments = jvm_arguments.clone();
+        arguments.push("example.Main".to_string());
+        arguments.extend(game_arguments.iter().cloned());
+        let launch = LaunchSpec {
+            executable: PathBuf::from(r"C:\Program Files\Java\bin\java.exe"),
+            arguments,
+            jvm_arguments,
+            main_class: "example.Main".to_string(),
+            game_arguments,
+            working_directory: temp.path.clone(),
+        };
+        let prepared =
+            prepare_process_arguments(&temp.path, "job-argfile", &launch, 21, &[token.to_string()])
+                .expect("long Java 21 command should use @argfile");
+        let argfile = prepared.argfile_path.expect("argfile path");
+        assert!(prepared.arguments[0].starts_with('@'));
+        assert_eq!(prepared.arguments[1], "example.Main");
+        assert!(prepared.arguments.contains(&token.to_string()));
+        let contents = fs::read_to_string(&argfile).unwrap();
+        assert!(contents.contains("-cp"));
+        assert!(!contents.contains(token));
+        assert!(argfile.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_java_8_command_reports_actionable_limit_error() {
+        let temp = TempRoot::new("argfile-java8");
+        let jvm_arguments = vec![
+            "-cp".to_string(),
+            "a".repeat(WINDOWS_COMMAND_LINE_LIMIT + 100),
+        ];
+        let mut arguments = jvm_arguments.clone();
+        arguments.push("example.Main".to_string());
+        let launch = LaunchSpec {
+            executable: PathBuf::from("java.exe"),
+            arguments,
+            jvm_arguments,
+            main_class: "example.Main".to_string(),
+            game_arguments: Vec::new(),
+            working_directory: temp.path.clone(),
+        };
+        let error = prepare_process_arguments(&temp.path, "job-java8", &launch, 8, &[])
+            .err()
+            .expect("Java 8 cannot use @argfile");
+        assert!(error.contains("Java 8"), "{error}");
+        assert!(error.contains("@argfile"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_line_limit_reserves_the_terminating_nul() {
+        let temp = TempRoot::new("argfile-boundary");
+        let executable = "java.exe";
+        let fixed_units = windows_command_line_units(executable, &["M".to_string()]);
+        let exact_argument_length = WINDOWS_COMMAND_LINE_LIMIT - fixed_units - 1;
+        let exact_argument = "a".repeat(exact_argument_length);
+        let exact_launch = LaunchSpec {
+            executable: PathBuf::from(executable),
+            arguments: vec![exact_argument.clone(), "M".to_string()],
+            jvm_arguments: vec![exact_argument.clone()],
+            main_class: "M".to_string(),
+            game_arguments: Vec::new(),
+            working_directory: temp.path.clone(),
+        };
+        assert_eq!(
+            windows_command_line_units(executable, &exact_launch.arguments),
+            WINDOWS_COMMAND_LINE_LIMIT
+        );
+        let direct = prepare_process_arguments(&temp.path, "job-boundary", &exact_launch, 21, &[])
+            .expect("the maximum command line excluding the terminating NUL should be direct");
+        assert!(direct.argfile_path.is_none());
+        assert_eq!(direct.arguments, exact_launch.arguments);
+
+        let over_argument = "a".repeat(exact_argument_length + 1);
+        let over_launch = LaunchSpec {
+            executable: PathBuf::from(executable),
+            arguments: vec![over_argument.clone(), "M".to_string()],
+            jvm_arguments: vec![over_argument],
+            main_class: "M".to_string(),
+            game_arguments: Vec::new(),
+            working_directory: temp.path.clone(),
+        };
+        assert_eq!(
+            windows_command_line_units(executable, &over_launch.arguments),
+            WINDOWS_COMMAND_LINE_LIMIT + 1
+        );
+        let argfile =
+            prepare_process_arguments(&temp.path, "job-boundary-over", &over_launch, 21, &[])
+                .expect("one UTF-16 unit over the argument limit should use @argfile");
+        assert!(argfile.argfile_path.is_some());
+        let error =
+            prepare_process_arguments(&temp.path, "job-boundary-over-java8", &over_launch, 8, &[])
+                .err()
+                .expect("Java 8 cannot pass a command line including the terminating NUL");
+        assert!(error.contains("@argfile"), "{error}");
+    }
+
+    #[test]
     fn unknown_placeholder_and_log_redaction_are_safe() {
         let values = placeholder_map();
         assert!(substitute_placeholders("${missing}", &values)
@@ -2123,6 +4571,41 @@ mod tests {
         let mut file = fs::File::create(path).expect("create fixture file");
         file.write_all(bytes).expect("write fixture file");
         sha1_bytes(bytes)
+    }
+
+    fn serve_bytes_once(body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture server");
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = Vec::new();
+                        let mut buffer = [0_u8; 1024];
+                        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer) {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => request.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        format!("http://{address}/lib-1.jar")
     }
 
     struct InstallFixture {
@@ -2168,6 +4651,22 @@ mod tests {
             &shared_root.join("libraries").join(library_rel),
             library_bytes,
         );
+        let native_rel = "example/native/1/native-1-natives-windows.jar";
+        let native_archive_path = shared_root.join("libraries").join(native_rel);
+        fs::create_dir_all(native_archive_path.parent().unwrap()).unwrap();
+        let native_file_bytes = b"native-dll-fixture";
+        {
+            let mut writer = zip::ZipWriter::new(fs::File::create(&native_archive_path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("META-INF/MANIFEST.MF", options).unwrap();
+            writer.write_all(b"manifest").unwrap();
+            writer.start_file("example.dll", options).unwrap();
+            writer.write_all(native_file_bytes).unwrap();
+            writer.finish().unwrap();
+        }
+        let native_archive_hash = sha1_bytes(&fs::read(&native_archive_path).unwrap());
+        let native_archive_size = fs::metadata(&native_archive_path).unwrap().len();
+        write_file(&natives_directory.join("example.dll"), native_file_bytes);
 
         let resource_bytes = b"legacy-resource";
         let resource_hash = sha1_bytes(resource_bytes);
@@ -2227,6 +4726,20 @@ mod tests {
                             "url": "https://example.invalid/lib-1.jar"
                         }
                     }
+                },
+                {
+                    "name": "example:native:1:natives-windows",
+                    "downloads": {
+                        "artifact": {
+                            "path": native_rel,
+                            "sha1": native_archive_hash,
+                            "size": native_archive_size,
+                            "url": ""
+                        }
+                    },
+                    "extract": {
+                        "exclude": ["META-INF/"]
+                    }
                 }
             ],
             "minecraftArguments": "--username ${auth_player_name} --gameDir ${game_directory} --assetsDir ${game_assets}"
@@ -2240,7 +4753,7 @@ mod tests {
             version_id.to_string(),
             json!({
                 "versionId": version_id,
-                "nativeFiles": 0
+                "nativeFiles": 1
             }),
         );
         let installations = json!({
@@ -2281,10 +4794,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_plan_rejects_corrupted_installation_files() {
+    async fn launch_preparation_repairs_library_client_native_and_resource_files() {
         let fixture = create_install_fixture("1.5.2");
         let manager = GameManager::new(fixture.app_data.clone());
         let job_id = "game-test";
+        let storage = storage_segment("1.5.2");
+        let version_json_path = fixture
+            .game_directory
+            .join("versions")
+            .join(&storage)
+            .join(format!("{storage}.json"));
+        let library_url = serve_bytes_once(b"library-fixture".to_vec());
+        let mut version_json: Value =
+            serde_json::from_slice(&fs::read(&version_json_path).unwrap()).unwrap();
+        version_json["libraries"][0]["downloads"]["artifact"]["url"] = json!(library_url);
+        fs::write(
+            &version_json_path,
+            serde_json::to_vec_pretty(&version_json).unwrap(),
+        )
+        .unwrap();
         {
             let mut state = manager
                 .shared
@@ -2305,6 +4833,8 @@ mod tests {
                 duration_ms: None,
                 exit_code: None,
                 error: None,
+                diagnosis: None,
+                session_log_path: None,
                 updated_at: 0,
             });
         }
@@ -2324,7 +4854,23 @@ mod tests {
             .join("libraries")
             .join("example/lib/1/lib-1.jar");
         fs::write(&library, b"corrupted").unwrap();
-        let error = prepare_launch(
+        let client_copy = fixture
+            .game_directory
+            .join("versions")
+            .join(&storage)
+            .join(format!("{storage}.jar"));
+        fs::remove_file(&client_copy).unwrap();
+        let resource_copy = fixture.game_directory.join("resources").join("test.txt");
+        fs::remove_file(&resource_copy).unwrap();
+        let natives_directory = fixture
+            .game_directory
+            .join("versions")
+            .join(&storage)
+            .join("natives");
+        fs::write(natives_directory.join("example.dll"), b"corrupted-native").unwrap();
+        fs::write(natives_directory.join("stale.dll"), b"unexpected").unwrap();
+
+        let repaired = prepare_launch(
             &manager.shared,
             None,
             job_id,
@@ -2332,9 +4878,53 @@ mod tests {
             &[fixture.token.clone()],
         )
         .await
-        .err()
-        .expect("corruption must fail");
-        assert!(error.contains("SHA-1"));
+        .expect("launch preparation should repair missing and corrupted files");
+        assert_eq!(repaired.plan.version_id, "1.5.2");
+        assert_eq!(fs::read(&library).unwrap(), b"library-fixture");
+        assert_eq!(fs::read(&client_copy).unwrap(), b"client-jar-fixture");
+        assert_eq!(fs::read(&resource_copy).unwrap(), b"legacy-resource");
+        assert_eq!(
+            fs::read(natives_directory.join("example.dll")).unwrap(),
+            b"native-dll-fixture"
+        );
+        assert!(!natives_directory.join("stale.dll").exists());
+    }
+
+    #[tokio::test]
+    async fn launch_preparation_replaces_files_blocking_native_and_legacy_resource_roots() {
+        let fixture = create_install_fixture("1.5.2");
+        let manager = GameManager::new(fixture.app_data.clone());
+        let storage = storage_segment("1.5.2");
+        let natives_directory = fixture
+            .game_directory
+            .join("versions")
+            .join(&storage)
+            .join("natives");
+        fs::remove_dir_all(&natives_directory).unwrap();
+        fs::write(&natives_directory, b"unexpected-root-file").unwrap();
+        let resources_directory = fixture.game_directory.join("resources");
+        fs::remove_dir_all(&resources_directory).unwrap();
+        fs::write(&resources_directory, b"unexpected-root-file").unwrap();
+
+        let repaired = prepare_launch(
+            &manager.shared,
+            None,
+            "game-root-file-test",
+            &fixture.instance,
+            &[fixture.token.clone()],
+        )
+        .await
+        .expect("file-blocked native and legacy resource roots should be rebuilt");
+
+        assert_eq!(repaired.plan.version_id, "1.5.2");
+        assert_eq!(
+            fs::read(natives_directory.join("example.dll")).unwrap(),
+            b"native-dll-fixture"
+        );
+        assert_eq!(
+            fs::read(resources_directory.join("test.txt")).unwrap(),
+            b"legacy-resource"
+        );
     }
 
     #[tokio::test]
@@ -2504,7 +5094,8 @@ mod tests {
         .await
         .err()
         .expect("tampered Forge client library must fail");
-        assert!(error.contains("SHA-1"), "{error}");
+        assert!(error.contains("离线依赖"), "{error}");
+        assert!(error.contains("没有下载地址"), "{error}");
     }
 
     #[test]
@@ -2556,17 +5147,112 @@ mod tests {
             .any(|argument| argument.contains("natives-windows")));
     }
 
+    #[test]
+    fn native_verification_rejects_unexpected_files() {
+        let fixture = create_install_fixture("1.5.2");
+        let preparation = load_launch_preparation(
+            &fixture.shared_root,
+            &fixture.instance_directory,
+            &fixture.game_directory,
+            "1.5.2",
+        )
+        .expect("load preparation");
+        let unexpected = preparation.plan.natives_directory.join("stale.dll");
+        fs::write(&unexpected, b"unexpected").unwrap();
+        let error = verify_natives(&preparation.plan, Some(1))
+            .expect_err("unexpected native files must be rejected");
+        assert!(error.contains("非预期文件"), "{error}");
+        assert!(error.contains("stale.dll"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn virtual_assets_repair_and_launch_use_the_shared_index_directory() {
+        let fixture = create_install_fixture("1.5.2");
+        let manager = GameManager::new(fixture.app_data.clone());
+        let asset_index_path = fixture
+            .shared_root
+            .join("assets")
+            .join("indexes")
+            .join("legacy.json");
+        let mut asset_index: Value =
+            serde_json::from_slice(&fs::read(&asset_index_path).unwrap()).unwrap();
+        asset_index["map_to_resources"] = json!(false);
+        asset_index["virtual"] = json!(true);
+        let asset_index_bytes = serde_json::to_vec(&asset_index).unwrap();
+        fs::write(&asset_index_path, &asset_index_bytes).unwrap();
+        let storage = storage_segment("1.5.2");
+        let version_json_path = fixture
+            .game_directory
+            .join("versions")
+            .join(&storage)
+            .join(format!("{storage}.json"));
+        let mut version_json: Value =
+            serde_json::from_slice(&fs::read(&version_json_path).unwrap()).unwrap();
+        version_json["assetIndex"]["sha1"] = json!(sha1_bytes(&asset_index_bytes));
+        version_json["assetIndex"]["size"] = json!(asset_index_bytes.len());
+        fs::write(
+            &version_json_path,
+            serde_json::to_vec_pretty(&version_json).unwrap(),
+        )
+        .unwrap();
+
+        let virtual_root = fixture
+            .shared_root
+            .join("assets")
+            .join("virtual")
+            .join("legacy");
+        fs::create_dir_all(virtual_root.parent().unwrap()).unwrap();
+        fs::write(&virtual_root, b"unexpected-root-file").unwrap();
+        let preparation = prepare_launch(
+            &manager.shared,
+            None,
+            "game-virtual-test",
+            &fixture.instance,
+            &[fixture.token.clone()],
+        )
+        .await
+        .expect("virtual resources should be repaired");
+        assert_eq!(
+            fs::read(virtual_root.join("test.txt")).unwrap(),
+            b"legacy-resource"
+        );
+        let spec = build_launch_spec(
+            &fixture.shared_root,
+            &fixture.instance,
+            &preparation,
+            PathBuf::from("java.exe"),
+            &identity(&fixture.token),
+            &windows_target(),
+        )
+        .expect("build virtual asset launch spec");
+        let assets_index = spec
+            .arguments
+            .iter()
+            .position(|argument| argument == "--assetsDir")
+            .expect("assetsDir");
+        assert_eq!(
+            PathBuf::from(&spec.arguments[assets_index + 1])
+                .canonicalize()
+                .unwrap(),
+            virtual_root.canonicalize().unwrap()
+        );
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn process_monitor_captures_logs_exit_codes_and_redacts_tokens() {
         let temp = TempRoot::new("process");
         let shared = Arc::new(GameShared {
             shared_root: temp.path.clone(),
+            storage_root: temp.path.join("game"),
             state: Mutex::new(GameState {
                 snapshot: None,
                 logs: VecDeque::new(),
                 next_sequence: 0,
                 stop_sender: None,
+                process_identity: None,
+                game_directory: None,
+                operations: Vec::new(),
             }),
         });
         let token = "process-secret-token";
@@ -2591,6 +5277,8 @@ mod tests {
             "1.5.2".to_string(),
             command,
             secrets,
+            None,
+            temp.path.clone(),
         )
         .await
         .expect("spawn test process");
@@ -2631,11 +5319,15 @@ mod tests {
         let temp = TempRoot::new("process-states");
         let shared = Arc::new(GameShared {
             shared_root: temp.path.clone(),
+            storage_root: temp.path.join("game"),
             state: Mutex::new(GameState {
                 snapshot: None,
                 logs: VecDeque::new(),
                 next_sequence: 0,
                 stop_sender: None,
+                process_identity: None,
+                game_directory: None,
+                operations: Vec::new(),
             }),
         });
         let secrets = Arc::new(Vec::new());
@@ -2656,6 +5348,8 @@ mod tests {
             "1.21.1".to_string(),
             normal_command,
             secrets.clone(),
+            None,
+            temp.path.clone(),
         )
         .await
         .expect("spawn normal process");
@@ -2694,6 +5388,8 @@ mod tests {
             "1.21.1".to_string(),
             running_command,
             secrets,
+            None,
+            temp.path.clone(),
         )
         .await
         .expect("spawn stoppable process");
@@ -2714,5 +5410,1258 @@ mod tests {
         assert_eq!(stopped.status, "stopped");
         assert!(stopped.ended_at.is_some());
         assert!(stopped.duration_ms.is_some());
+    }
+
+    #[test]
+    fn persisted_terminal_session_and_sanitized_logs_survive_restart() {
+        let temp = TempRoot::new("persist-terminal");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-persist-terminal";
+        let log_path = log_path_for_job(&manager.shared.storage_root, job_id);
+        prepare_log_storage(&manager.shared.storage_root, &log_path);
+        let timestamp = now_millis();
+        {
+            let mut state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.snapshot = Some(GameLaunchSnapshot {
+                job_id: job_id.to_string(),
+                instance_id: "instance".to_string(),
+                instance_name: "Persisted".to_string(),
+                version_id: "1.21.1".to_string(),
+                status: "normal_exit".to_string(),
+                message: "Minecraft 已正常退出".to_string(),
+                progress: 100.0,
+                pid: None,
+                started_at: Some(timestamp - 500),
+                ended_at: Some(timestamp),
+                duration_ms: Some(500),
+                exit_code: Some(0),
+                error: None,
+                diagnosis: Some(GameDiagnosis {
+                    code: "clean_exit".to_string(),
+                    title: "进程正常退出".to_string(),
+                    summary: "退出码 0".to_string(),
+                    archive_path: None,
+                    crash_report_path: None,
+                }),
+                session_log_path: Some(log_path.display().to_string()),
+                updated_at: timestamp,
+            });
+            state.next_sequence = 0;
+        }
+        append_log(
+            &manager.shared,
+            None,
+            job_id,
+            "stdout",
+            "session-secret-token",
+            &["session-secret-token".to_string()],
+        );
+        append_log(&manager.shared, None, job_id, "launcher", "普通日志", &[]);
+        {
+            let state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            persist_state_record(&manager.shared, &state).expect("persist terminal session");
+        }
+
+        let recovered = GameManager::new(temp.path.clone());
+        let snapshot = recovered.snapshot().expect("restored snapshot");
+        assert_eq!(snapshot.status, "normal_exit");
+        assert_eq!(snapshot.exit_code, Some(0));
+        assert!(snapshot.diagnosis.is_some());
+        let logs = recovered.recent_logs();
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().any(|entry| entry.line == "[已脱敏]"));
+        assert!(logs.iter().any(|entry| entry.line == "普通日志"));
+        let persisted_log = fs::read_to_string(&log_path).expect("persisted log");
+        assert!(!persisted_log.contains("session-secret-token"));
+        assert!(persisted_log.contains("[已脱敏]"));
+    }
+
+    #[test]
+    fn active_instance_rejects_mutating_operations_until_stopped() {
+        let temp = TempRoot::new("active-guard");
+        let manager = GameManager::new(temp.path.clone());
+        {
+            let mut state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.snapshot = Some(GameLaunchSnapshot {
+                job_id: "job-active".to_string(),
+                instance_id: "instance-a".to_string(),
+                instance_name: "Active".to_string(),
+                version_id: "1.21.1".to_string(),
+                status: "running".to_string(),
+                message: "running".to_string(),
+                progress: 100.0,
+                pid: Some(1234),
+                started_at: Some(now_millis()),
+                ended_at: None,
+                duration_ms: None,
+                exit_code: None,
+                error: None,
+                diagnosis: None,
+                session_log_path: None,
+                updated_at: now_millis(),
+            });
+        }
+        assert!(manager
+            .ensure_instance_idle("instance-a", "删除实例")
+            .is_err());
+        assert!(manager
+            .reserve_instance_operation("instance-a", "更新整合包")
+            .is_err());
+        assert!(manager
+            .ensure_instance_idle("instance-b", "删除实例")
+            .is_ok());
+        {
+            let mut state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.snapshot.as_mut().unwrap().status = "stopped".to_string();
+        }
+        assert!(manager
+            .ensure_instance_idle("instance-a", "删除实例")
+            .is_ok());
+        assert!(manager
+            .reserve_instance_operation("instance-a", "更新整合包")
+            .is_ok());
+    }
+
+    fn create_test_instance(root: &TempRoot, instances: &InstanceManager, name: &str) -> String {
+        instances
+            .create_instance(InstanceInput {
+                name: name.to_string(),
+                minecraft_version: "1.21.1".to_string(),
+                memory_mb: 2048,
+                java_path: String::new(),
+                mod_loader: "vanilla".to_string(),
+                mod_loader_version: String::new(),
+            })
+            .expect("create test instance")
+            .instances
+            .into_iter()
+            .find(|instance| instance.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "test instance {} missing under {}",
+                    name,
+                    root.path.display()
+                )
+            })
+            .id
+    }
+
+    #[test]
+    fn launch_reservation_blocks_instance_mutation_before_identity_request() {
+        let temp = TempRoot::new("launch-reservation");
+        let instances = InstanceManager::new(temp.path.clone());
+        let instance_id = create_test_instance(&temp, &instances, "Reserved");
+        let manager = GameManager::new(temp.path.clone());
+
+        let reservation = manager
+            .begin_launch_without_events(&instances, &instance_id)
+            .expect("reserve launch");
+        assert_eq!(
+            manager.snapshot().expect("reserved launch snapshot").status,
+            "validating"
+        );
+        assert!(manager
+            .reserve_instance_operation(&instance_id, "修改实例配置")
+            .is_err());
+        assert!(manager
+            .ensure_instance_idle(&instance_id, "删除实例")
+            .is_err());
+        assert!(manager
+            .reserve_runtime_operation("删除 Java Runtime")
+            .is_err());
+
+        drop(reservation);
+        let failed = manager.snapshot().expect("failed reservation snapshot");
+        assert_eq!(failed.status, "failed");
+        assert!(failed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("取消或中断")));
+        assert!(manager
+            .ensure_instance_idle(&instance_id, "删除实例")
+            .is_ok());
+    }
+
+    #[test]
+    fn instance_operation_reservation_is_atomic_and_released_on_drop() {
+        let temp = TempRoot::new("operation-reservation");
+        let instances = InstanceManager::new(temp.path.clone());
+        let first = create_test_instance(&temp, &instances, "First");
+        let second = create_test_instance(&temp, &instances, "Second");
+        let manager = GameManager::new(temp.path.clone());
+
+        let operation = manager
+            .reserve_instance_operation(&first, "更新整合包")
+            .expect("reserve update");
+        assert!(manager
+            .reserve_instance_operation(&first, "删除 Mod")
+            .is_err());
+        assert!(manager
+            .begin_launch_without_events(&instances, &first)
+            .is_err());
+        let other = manager
+            .reserve_instance_operation(&second, "修改实例配置")
+            .expect("unrelated instance remains available");
+        drop(other);
+        drop(operation);
+
+        let reservation = manager
+            .begin_launch_without_events(&instances, &first)
+            .expect("launch can be reserved after operation");
+        let error = manager.fail_launch(reservation, "模拟启动准备失败");
+        assert_eq!(error, "模拟启动准备失败");
+        assert_eq!(manager.snapshot().unwrap().status, "failed");
+        assert!(manager
+            .reserve_instance_operation(&first, "修改实例配置")
+            .is_ok());
+    }
+
+    #[test]
+    fn concurrent_instance_commands_allow_exactly_one_reservation() {
+        let temp = TempRoot::new("concurrent-operation-reservation");
+        let instances = InstanceManager::new(temp.path.clone());
+        let instance_id = create_test_instance(&temp, &instances, "Concurrent");
+        let manager = GameManager::new(temp.path.clone());
+        let start = std::sync::Barrier::new(2);
+        let finish = std::sync::Barrier::new(2);
+        let reserved = AtomicUsize::new(0);
+        let rejected = AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            for action in ["修改实例配置", "更新整合包"] {
+                let start = &start;
+                let finish = &finish;
+                let reserved = &reserved;
+                let rejected = &rejected;
+                let manager = &manager;
+                let instance_id = &instance_id;
+                scope.spawn(move || {
+                    start.wait();
+                    match manager.reserve_instance_operation(instance_id, action) {
+                        Ok(guard) => {
+                            reserved.fetch_add(1, Ordering::SeqCst);
+                            finish.wait();
+                            drop(guard);
+                        }
+                        Err(error) => {
+                            assert!(
+                                error.contains("实例正在"),
+                                "unexpected reservation error: {error}"
+                            );
+                            rejected.fetch_add(1, Ordering::SeqCst);
+                            finish.wait();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(reserved.load(Ordering::SeqCst), 1);
+        assert_eq!(rejected.load(Ordering::SeqCst), 1);
+        assert!(manager
+            .reserve_instance_operation(&instance_id, "删除 Mod")
+            .is_ok());
+    }
+
+    #[test]
+    fn runtime_reservation_blocks_all_launches_and_releases_after_drop() {
+        let temp = TempRoot::new("runtime-reservation");
+        let instances = InstanceManager::new(temp.path.clone());
+        let first = create_test_instance(&temp, &instances, "First Runtime");
+        let second = create_test_instance(&temp, &instances, "Second Runtime");
+        let manager = GameManager::new(temp.path.clone());
+
+        let runtime = manager
+            .reserve_runtime_operation("删除 Java Runtime")
+            .expect("reserve runtime maintenance");
+        assert!(manager
+            .begin_launch_without_events(&instances, &first)
+            .is_err());
+        assert!(manager
+            .reserve_instance_operation(&second, "修改实例配置")
+            .is_err());
+        drop(runtime);
+
+        assert!(manager
+            .begin_launch_without_events(&instances, &first)
+            .is_ok());
+    }
+
+    #[test]
+    fn restart_distinguishes_interrupted_start_and_lost_process() {
+        for (label, status, expected_code) in [
+            ("preparing", "preparing", "launcher_restarted"),
+            ("running", "running", "process_lost"),
+        ] {
+            let temp = TempRoot::new(&format!("restart-code-{label}"));
+            let manager = GameManager::new(temp.path.clone());
+            let job_id = format!("game-{label}");
+            let log_path = log_path_for_job(&manager.shared.storage_root, &job_id);
+            prepare_log_storage(&manager.shared.storage_root, &log_path);
+            let timestamp = now_millis();
+            {
+                let mut state = manager
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.snapshot = Some(GameLaunchSnapshot {
+                    job_id: job_id.clone(),
+                    instance_id: "instance".to_string(),
+                    instance_name: "Restart".to_string(),
+                    version_id: "1.21.1".to_string(),
+                    status: status.to_string(),
+                    message: "active".to_string(),
+                    progress: 50.0,
+                    pid: (status == "running").then_some(u32::MAX),
+                    started_at: (status == "running").then_some(timestamp),
+                    ended_at: None,
+                    duration_ms: None,
+                    exit_code: None,
+                    error: None,
+                    diagnosis: None,
+                    session_log_path: Some(log_path.display().to_string()),
+                    updated_at: timestamp,
+                });
+                state.process_identity = (status == "running").then_some(ProcessIdentity {
+                    pid: u32::MAX,
+                    created_at: 1,
+                });
+                state.game_directory = Some(temp.path.clone());
+            }
+            {
+                let state = manager
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                persist_state_record(&manager.shared, &state).expect("persist interrupted session");
+            }
+            drop(manager);
+
+            let recovered = GameManager::new(temp.path.clone());
+            let snapshot = recovered.snapshot().expect("recovered snapshot");
+            assert_eq!(
+                snapshot
+                    .diagnosis
+                    .as_ref()
+                    .map(|diagnosis| diagnosis.code.as_str()),
+                Some(expected_code)
+            );
+            if expected_code == "launcher_restarted" {
+                assert_eq!(snapshot.status, "failed");
+            } else {
+                assert_eq!(snapshot.status, "abnormal_exit");
+            }
+        }
+    }
+
+    #[test]
+    fn restart_marks_missing_process_and_archives_diagnosed_crash_report() {
+        let temp = TempRoot::new("recover-crash");
+        let game_directory = temp.path.join("game-dir");
+        let crash_directory = game_directory.join("crash-reports");
+        fs::create_dir_all(&crash_directory).unwrap();
+        fs::write(
+            crash_directory.join("crash-2026-12-21.txt"),
+            concat!(
+                "---- Minecraft Crash Report ----\n",
+                "java.lang.OutOfMemoryError: Java heap space\n",
+                "accessToken=json-secret-value\n",
+                "\"accessToken\":\"json-secret-value\"\n",
+                "token:legacy-secret:uuid-value\n"
+            ),
+        )
+        .unwrap();
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-recover-crash";
+        let log_path = log_path_for_job(&manager.shared.storage_root, job_id);
+        prepare_log_storage(&manager.shared.storage_root, &log_path);
+        let started_at = now_millis().saturating_sub(1_000);
+        {
+            let mut state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.snapshot = Some(GameLaunchSnapshot {
+                job_id: job_id.to_string(),
+                instance_id: "instance".to_string(),
+                instance_name: "Crash".to_string(),
+                version_id: "1.20.1".to_string(),
+                status: "running".to_string(),
+                message: "Minecraft 运行中".to_string(),
+                progress: 100.0,
+                pid: Some(u32::MAX),
+                started_at: Some(started_at),
+                ended_at: None,
+                duration_ms: None,
+                exit_code: None,
+                error: None,
+                diagnosis: None,
+                session_log_path: Some(log_path.display().to_string()),
+                updated_at: started_at,
+            });
+            state.process_identity = Some(ProcessIdentity {
+                pid: u32::MAX,
+                created_at: 1,
+            });
+            state.game_directory = Some(game_directory.clone());
+            state.next_sequence = 0;
+        }
+        append_log(
+            &manager.shared,
+            None,
+            job_id,
+            "stdout",
+            "persisted line",
+            &[],
+        );
+        {
+            let state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            persist_state_record(&manager.shared, &state).expect("persist running session");
+        }
+
+        let recovered = GameManager::new(temp.path.clone());
+        let snapshot = recovered.snapshot().expect("recovered snapshot");
+        assert_eq!(snapshot.status, "abnormal_exit");
+        assert!(snapshot.exit_code.is_none());
+        let diagnosis = snapshot.diagnosis.expect("diagnosis");
+        assert_eq!(diagnosis.code, "out_of_memory");
+        let crash_report = diagnosis.crash_report_path.expect("crash report copy");
+        let archived = fs::read_to_string(&crash_report).expect("archived report");
+        assert!(archived.contains("[已脱敏]"));
+        assert!(!archived.contains("json-secret-value"));
+        assert!(!archived.contains("legacy-secret"));
+        assert!(!archived.contains("uuid-value"));
+        let archive = diagnosis.archive_path.expect("archive directory");
+        assert!(PathBuf::from(archive).join("diagnosis.json").is_file());
+        assert!(PathBuf::from(&crash_report).is_file());
+        assert!(!argfile_path_for_job(&recovered.shared.shared_root, job_id).exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn restarted_manager_reattaches_and_safely_stops_existing_process() {
+        let temp = TempRoot::new("reattach");
+        let mut command = Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command.spawn().expect("spawn external process");
+        let pid = child.id().expect("child pid");
+        let created_at = process_creation_time(pid).expect("process creation time");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-reattach";
+        let log_path = log_path_for_job(&manager.shared.storage_root, job_id);
+        prepare_log_storage(&manager.shared.storage_root, &log_path);
+        let started_at = now_millis();
+        {
+            let mut state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.snapshot = Some(GameLaunchSnapshot {
+                job_id: job_id.to_string(),
+                instance_id: "instance".to_string(),
+                instance_name: "Reattach".to_string(),
+                version_id: "1.21.1".to_string(),
+                status: "running".to_string(),
+                message: "Minecraft 运行中".to_string(),
+                progress: 100.0,
+                pid: Some(pid),
+                started_at: Some(started_at),
+                ended_at: None,
+                duration_ms: None,
+                exit_code: None,
+                error: None,
+                diagnosis: None,
+                session_log_path: Some(log_path.display().to_string()),
+                updated_at: started_at,
+            });
+            state.process_identity = Some(ProcessIdentity { pid, created_at });
+            state.game_directory = Some(temp.path.clone());
+            state.next_sequence = 0;
+        }
+        append_log(
+            &manager.shared,
+            None,
+            job_id,
+            "stdout",
+            "before restart",
+            &[],
+        );
+        {
+            let state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            persist_state_record(&manager.shared, &state).expect("persist live session");
+        }
+        drop(manager);
+
+        let recovered = GameManager::new(temp.path.clone());
+        assert_eq!(
+            recovered.snapshot().expect("restored running").status,
+            "running"
+        );
+        recovered.start_recovery_monitor_without_events();
+        assert!(recovered.stop().expect("request recovered stop"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let terminal = loop {
+            let snapshot = recovered.snapshot().expect("recovered snapshot");
+            if !is_active_status(&snapshot.status) {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "恢复进程停止超时");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        assert_eq!(terminal.status, "stopped");
+        assert_eq!(
+            terminal
+                .diagnosis
+                .as_ref()
+                .map(|diagnosis| diagnosis.code.as_str()),
+            Some("user_stopped")
+        );
+        assert!(recovered
+            .recent_logs()
+            .iter()
+            .any(|entry| { entry.line.contains("Minecraft 进程已由用户停止") }));
+    }
+
+    #[test]
+    fn recovery_monitor_starts_without_caller_tokio_runtime() {
+        let temp = TempRoot::new("recover-outside-runtime");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-outside-runtime";
+        let argfile = prepare_active_recovery_session(&manager, job_id, 424_242, 99);
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let probe_counter = probe_count.clone();
+        let confirmed_probe = confirmed.clone();
+        let shared = manager.shared.clone();
+        let start = std::thread::spawn(move || {
+            start_recovery_monitor_with_probe(
+                shared,
+                None,
+                move |_| {
+                    probe_counter.fetch_add(1, Ordering::Relaxed);
+                    if confirmed_probe.load(Ordering::Relaxed) {
+                        ProcessProbe::Exited(Some(ProcessExit {
+                            code: Some(0),
+                            success: true,
+                        }))
+                    } else {
+                        ProcessProbe::Unknown("等待进程".to_string())
+                    }
+                },
+                |_| TerminateOutcome::AlreadyExitedOrReused,
+            );
+        });
+        start
+            .join()
+            .expect("恢复监控应可在没有调用方 Tokio 运行时的上下文中启动");
+
+        wait_until_blocking(
+            || probe_count.load(Ordering::Relaxed) >= 1,
+            "恢复监控未在无 Tokio 调用上下文中启动",
+        );
+        confirmed.store(true, Ordering::Relaxed);
+        wait_until_blocking(
+            || {
+                manager
+                    .snapshot()
+                    .is_some_and(|snapshot| !is_active_status(&snapshot.status))
+                    && manager
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .process_identity
+                        .is_none()
+            },
+            "恢复监控未在确认退出后收尾",
+        );
+        let terminal = manager.snapshot().expect("terminal snapshot");
+        assert_eq!(terminal.status, "normal_exit");
+        assert_eq!(terminal.exit_code, Some(0));
+        assert!(!argfile.exists());
+    }
+
+    #[test]
+    fn restore_loads_logs_from_equivalent_managed_path_spelling() {
+        let temp = TempRoot::new("restore-log-alias");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-log-alias";
+        prepare_active_recovery_session(&manager, job_id, 424_242, 99);
+        append_log(&manager.shared, None, job_id, "stdout", "first", &[]);
+        append_log(&manager.shared, None, job_id, "stdout", "second", &[]);
+        let logs_dir = manager.shared.storage_root.join(LOGS_DIRECTORY);
+        let log_path = logs_dir.join(format!("{job_id}.jsonl"));
+        let alias_dir = manager.shared.storage_root.join("alias");
+        fs::create_dir_all(&alias_dir).unwrap();
+        let recorded_alias = alias_dir
+            .join("..")
+            .join(LOGS_DIRECTORY)
+            .join(format!("{job_id}.jsonl"));
+        assert!(!recorded_alias.starts_with(&logs_dir));
+        let record = {
+            let mut state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let snapshot = state.snapshot.as_mut().expect("active snapshot");
+            snapshot.session_log_path = Some(recorded_alias.display().to_string());
+            snapshot.status = "stopped".to_string();
+            snapshot.ended_at = Some(now_millis());
+            state.process_identity = None;
+            persisted_session_from_state(&state).expect("persisted session")
+        };
+        persist_session_record(&manager.shared, &record).unwrap();
+        drop(manager);
+
+        let restored = GameManager::new(temp.path.clone());
+        let logs = restored.recent_logs();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].line, "first");
+        assert_eq!(logs[1].line, "second");
+        let appended = append_log(&restored.shared, None, job_id, "launcher", "third", &[]);
+        assert_eq!(appended.sequence, 2);
+        let persisted = fs::read_to_string(&log_path).unwrap();
+        let entries = persisted
+            .lines()
+            .map(|line| serde_json::from_str::<GameLogEntry>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.last().unwrap().sequence, 2);
+    }
+
+    fn prepare_active_recovery_session(
+        manager: &GameManager,
+        job_id: &str,
+        pid: u32,
+        created_at: u64,
+    ) -> PathBuf {
+        let game_directory = manager.shared.storage_root.join("game-dir");
+        fs::create_dir_all(&game_directory).unwrap();
+        let log_path = log_path_for_job(&manager.shared.storage_root, job_id);
+        prepare_log_storage(&manager.shared.storage_root, &log_path);
+        let started_at = now_millis();
+        let argfile = argfile_path_for_job(&manager.shared.shared_root, job_id);
+        fs::create_dir_all(argfile.parent().unwrap()).unwrap();
+        fs::write(&argfile, b"-Xmx2G").unwrap();
+        let mut state = manager
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.snapshot = Some(GameLaunchSnapshot {
+            job_id: job_id.to_string(),
+            instance_id: "instance".to_string(),
+            instance_name: "Recovery".to_string(),
+            version_id: "1.21.1".to_string(),
+            status: "running".to_string(),
+            message: "Minecraft 运行中".to_string(),
+            progress: 100.0,
+            pid: Some(pid),
+            started_at: Some(started_at),
+            ended_at: None,
+            duration_ms: None,
+            exit_code: None,
+            error: None,
+            diagnosis: None,
+            session_log_path: Some(log_path.display().to_string()),
+            updated_at: started_at,
+        });
+        state.process_identity = Some(ProcessIdentity { pid, created_at });
+        state.game_directory = Some(game_directory);
+        state.next_sequence = 0;
+        persist_state_record(&manager.shared, &state).expect("persist active recovery session");
+        argfile
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{label}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn wait_until_blocking(mut condition: impl FnMut() -> bool, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{label}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn restore_releases_missing_or_corrupt_process_identity_without_probing() {
+        for (label, status, identity) in [
+            ("missing-running", "running", None),
+            ("missing-stopping", "stopping", None),
+            (
+                "zero-pid",
+                "running",
+                Some(ProcessIdentity {
+                    pid: 0,
+                    created_at: 99,
+                }),
+            ),
+            (
+                "zero-creation-time",
+                "running",
+                Some(ProcessIdentity {
+                    pid: 424_242,
+                    created_at: 0,
+                }),
+            ),
+            (
+                "pid-mismatch",
+                "running",
+                Some(ProcessIdentity {
+                    pid: 424_243,
+                    created_at: 99,
+                }),
+            ),
+        ] {
+            let temp = TempRoot::new(&format!("invalid-identity-{label}"));
+            let manager = GameManager::new(temp.path.clone());
+            let job_id = format!("game-invalid-{label}");
+            let argfile = prepare_active_recovery_session(&manager, &job_id, 424_242, 99);
+            {
+                let mut state = manager
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state
+                    .snapshot
+                    .as_mut()
+                    .expect("active recovery snapshot")
+                    .status = status.to_string();
+                state.process_identity = identity;
+                persist_state_record(&manager.shared, &state).expect("persist invalid identity");
+            }
+
+            restore_persisted_session_with_probe(&manager.shared, |_| -> ProcessProbe {
+                panic!("missing or corrupt identity must not be probed or terminated")
+            });
+
+            let snapshot = manager.snapshot().expect("settled snapshot");
+            assert_eq!(snapshot.status, "abnormal_exit", "{label}");
+            assert!(snapshot.ended_at.is_some(), "{label}");
+            assert!(snapshot
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("未尝试结束")));
+            assert_eq!(
+                snapshot
+                    .diagnosis
+                    .as_ref()
+                    .map(|diagnosis| diagnosis.code.as_str()),
+                Some("process_identity_invalid"),
+                "{label}"
+            );
+            assert!(!argfile.exists(), "{label} should remove stale argfile");
+            assert!(
+                !manager.has_active_process(),
+                "{label} should release the instance"
+            );
+            assert!(manager
+                .reserve_instance_operation("instance", "删除实例")
+                .is_ok());
+            assert!(manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .process_identity
+                .is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawned_process_stays_suspended_until_session_is_persisted() {
+        let temp = TempRoot::new("persist-then-resume");
+        let marker = temp.path.join("resumed.marker");
+        let marker_literal = marker.display().to_string().replace('\'', "''");
+        let script = format!("[System.IO.File]::WriteAllText('{marker_literal}', 'resumed')");
+        let mut command = Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let shared = Arc::new(GameShared {
+            shared_root: temp.path.clone(),
+            storage_root: temp.path.join("game"),
+            state: Mutex::new(GameState {
+                snapshot: None,
+                logs: VecDeque::new(),
+                next_sequence: 0,
+                stop_sender: None,
+                process_identity: None,
+                game_directory: None,
+                operations: Vec::new(),
+            }),
+        });
+        let mut persisted_before_resume = false;
+        let running = spawn_tracked_process_with_persistence(
+            shared.clone(),
+            None,
+            "job-persist-resume".to_string(),
+            "instance".to_string(),
+            "Instance".to_string(),
+            "1.21.1".to_string(),
+            command,
+            Arc::new(Vec::new()),
+            None,
+            temp.path.clone(),
+            |shared, record| {
+                assert!(!marker.exists(), "子进程在会话落盘前已经恢复执行");
+                persist_session_record(shared, record)?;
+                persisted_before_resume = true;
+                Ok(())
+            },
+        )
+        .await
+        .expect("persist session and resume process");
+
+        assert!(persisted_before_resume);
+        assert_eq!(running.status, "running");
+        wait_until(|| marker.is_file(), "恢复后的子进程没有执行").await;
+        wait_until(
+            || {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| !is_active_status(&snapshot.status))
+            },
+            "恢复后的子进程没有正常结束",
+        )
+        .await;
+        let snapshot = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot
+            .clone()
+            .expect("terminal snapshot");
+        assert_eq!(snapshot.status, "normal_exit");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn session_persistence_failure_terminates_suspended_child_and_releases_state() {
+        let temp = TempRoot::new("persist-failure-cleanup");
+        let marker = temp.path.join("should-not-run.marker");
+        let argfile = temp.path.join("launch.args");
+        fs::write(&argfile, b"-Xmx2G").unwrap();
+        let marker_literal = marker.display().to_string().replace('\'', "''");
+        let script = format!("[System.IO.File]::WriteAllText('{marker_literal}', 'unexpected')");
+        let mut command = Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let shared = Arc::new(GameShared {
+            shared_root: temp.path.clone(),
+            storage_root: temp.path.join("game"),
+            state: Mutex::new(GameState {
+                snapshot: None,
+                logs: VecDeque::new(),
+                next_sequence: 0,
+                stop_sender: None,
+                process_identity: None,
+                game_directory: None,
+                operations: Vec::new(),
+            }),
+        });
+        let mut observed_identity = None;
+        let error = spawn_tracked_process_with_persistence(
+            shared.clone(),
+            None,
+            "job-persist-failure".to_string(),
+            "instance".to_string(),
+            "Instance".to_string(),
+            "1.21.1".to_string(),
+            command,
+            Arc::new(Vec::new()),
+            Some(argfile.clone()),
+            temp.path.clone(),
+            |_shared, record| {
+                assert!(!marker.exists(), "子进程在故障注入前已经恢复执行");
+                observed_identity = record.process_identity.clone();
+                Err("注入的会话保存失败".to_string())
+            },
+        )
+        .await
+        .expect_err("injected persistence failure must fail the launch");
+
+        assert!(error.contains("保存游戏会话失败"));
+        assert!(error.contains("注入的会话保存失败"));
+        assert!(!marker.exists(), "保存失败后挂起子进程不应被恢复");
+        assert!(!argfile.exists(), "保存失败后应删除 Java argfile");
+        let identity = observed_identity.expect("spawned process identity");
+        assert!(
+            matches!(probe_attached_process(&identity), ProcessProbe::Exited(_)),
+            "保存失败后子进程必须已经终止并被回收"
+        );
+        let state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(state.snapshot.is_none());
+        assert!(state.stop_sender.is_none());
+        assert!(state.process_identity.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_probe_excludes_terminate_and_classifies_access_errors() {
+        assert_eq!(
+            RECOVERY_PROCESS_ACCESS,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE
+        );
+        assert_eq!(RECOVERY_PROCESS_ACCESS & PROCESS_TERMINATE, 0);
+        assert_eq!(
+            classify_process_open_error(ERROR_ACCESS_DENIED),
+            ProcessOpenError::AccessDenied
+        );
+        assert_eq!(
+            classify_process_open_error(ERROR_INVALID_PARAMETER),
+            ProcessOpenError::Exited
+        );
+        assert_eq!(
+            classify_process_open_error(321),
+            ProcessOpenError::Other(321)
+        );
+    }
+
+    #[test]
+    fn unknown_process_probe_keeps_recovered_session_active_and_identity() {
+        let temp = TempRoot::new("recover-access-denied");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-access-denied";
+        let argfile = prepare_active_recovery_session(&manager, job_id, 424_242, 99);
+
+        restore_persisted_session_with_probe(&manager.shared, |_| {
+            ProcessProbe::Unknown("ACCESS_DENIED".to_string())
+        });
+
+        let snapshot = manager.snapshot().expect("recovered snapshot");
+        assert_eq!(snapshot.status, "running");
+        assert!(snapshot.ended_at.is_none());
+        assert!(snapshot.diagnosis.is_none());
+        assert!(argfile.exists());
+        assert!(manager.has_active_process());
+        assert!(manager
+            .ensure_instance_idle("instance", "删除实例")
+            .is_err());
+        {
+            let state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(
+                state.process_identity,
+                Some(ProcessIdentity {
+                    pid: 424_242,
+                    created_at: 99,
+                })
+            );
+        }
+        let persisted = fs::read_to_string(manager.shared.storage_root.join(SESSION_FILE)).unwrap();
+        let persisted: PersistedGameSession = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(persisted.snapshot.status, "running");
+        assert!(persisted.process_identity.is_some());
+    }
+
+    #[test]
+    fn reused_pid_probe_settles_recovered_session_as_lost() {
+        let temp = TempRoot::new("recover-reused");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-reused";
+        let argfile = prepare_active_recovery_session(&manager, job_id, 424_242, 99);
+
+        restore_persisted_session_with_probe(&manager.shared, |_| ProcessProbe::Reused);
+
+        let snapshot = manager.snapshot().expect("recovered snapshot");
+        assert_eq!(snapshot.status, "abnormal_exit");
+        assert_eq!(
+            snapshot
+                .diagnosis
+                .as_ref()
+                .map(|diagnosis| diagnosis.code.as_str()),
+            Some("process_lost")
+        );
+        assert!(!argfile.exists());
+        assert!(manager.ensure_instance_idle("instance", "删除实例").is_ok());
+        let state = manager
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(state.process_identity.is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_monitor_retries_unknown_process_until_confirmed_exit() {
+        let temp = TempRoot::new("recover-retry");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-retrying";
+        let argfile = prepare_active_recovery_session(&manager, job_id, 424_242, 99);
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let terminate_count = Arc::new(AtomicUsize::new(0));
+        let confirmed_probe = confirmed.clone();
+        let probe_counter = probe_count.clone();
+        let terminate_counter = terminate_count.clone();
+
+        start_recovery_monitor_with_probe(
+            manager.shared.clone(),
+            None,
+            move |_| {
+                probe_counter.fetch_add(1, Ordering::Relaxed);
+                if confirmed_probe.load(Ordering::Relaxed) {
+                    ProcessProbe::Exited(Some(ProcessExit {
+                        code: Some(0),
+                        success: true,
+                    }))
+                } else {
+                    ProcessProbe::Unknown("系统拒绝访问".to_string())
+                }
+            },
+            move |_| {
+                terminate_counter.fetch_add(1, Ordering::Relaxed);
+                TerminateOutcome::Requested
+            },
+        );
+
+        wait_until(
+            || {
+                probe_count.load(Ordering::Relaxed) >= 2
+                    && manager
+                        .recent_logs()
+                        .iter()
+                        .any(|entry| entry.line.contains("系统拒绝访问"))
+            },
+            "恢复监控未持续重试未知进程状态",
+        )
+        .await;
+        let active = manager.snapshot().expect("active snapshot");
+        assert_eq!(active.status, "running");
+        assert!(argfile.exists());
+        assert_eq!(terminate_count.load(Ordering::Relaxed), 0);
+        assert!(manager
+            .ensure_instance_idle("instance", "删除实例")
+            .is_err());
+
+        confirmed.store(true, Ordering::Relaxed);
+        wait_until(
+            || {
+                manager
+                    .snapshot()
+                    .is_some_and(|snapshot| !is_active_status(&snapshot.status))
+                    && manager
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .process_identity
+                        .is_none()
+                    && !argfile.exists()
+            },
+            "恢复监控未在确认退出后收尾",
+        )
+        .await;
+        let terminal = manager.snapshot().expect("terminal snapshot");
+        assert_eq!(terminal.status, "normal_exit");
+        assert_eq!(terminal.exit_code, Some(0));
+        assert_eq!(
+            terminal
+                .diagnosis
+                .as_ref()
+                .map(|diagnosis| diagnosis.code.as_str()),
+            Some("clean_exit")
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_stop_keeps_stopping_when_termination_access_is_denied() {
+        let temp = TempRoot::new("recover-stop-denied");
+        let manager = GameManager::new(temp.path.clone());
+        let job_id = "game-stop-denied";
+        let argfile = prepare_active_recovery_session(&manager, job_id, 424_242, 99);
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let terminate_count = Arc::new(AtomicUsize::new(0));
+        let confirmed_probe = confirmed.clone();
+        let probe_counter = probe_count.clone();
+        let terminate_counter = terminate_count.clone();
+
+        start_recovery_monitor_with_probe(
+            manager.shared.clone(),
+            None,
+            move |_| {
+                probe_counter.fetch_add(1, Ordering::Relaxed);
+                if confirmed_probe.load(Ordering::Relaxed) {
+                    ProcessProbe::Exited(None)
+                } else {
+                    ProcessProbe::Unknown("系统拒绝访问".to_string())
+                }
+            },
+            move |_| {
+                terminate_counter.fetch_add(1, Ordering::Relaxed);
+                TerminateOutcome::PermissionDenied
+            },
+        );
+
+        wait_until(
+            || {
+                manager
+                    .recent_logs()
+                    .iter()
+                    .any(|entry| entry.line.contains("系统拒绝访问"))
+            },
+            "恢复监控未报告未知进程状态",
+        )
+        .await;
+        assert!(manager.stop().expect("request stop"));
+        wait_until(
+            || {
+                terminate_count.load(Ordering::Relaxed) >= 1
+                    && manager.snapshot().is_some_and(|snapshot| {
+                        snapshot.status == "stopping"
+                            && snapshot.message.contains("权限不足")
+                            && snapshot.message.contains("任务管理器")
+                    })
+            },
+            "停止权限失败未显示可操作提示",
+        )
+        .await;
+        let probes_before_wait = probe_count.load(Ordering::Relaxed);
+        wait_until(
+            || probe_count.load(Ordering::Relaxed) > probes_before_wait,
+            "未知状态在停止期间未继续重试",
+        )
+        .await;
+        let stopping = manager.snapshot().expect("stopping snapshot");
+        assert_eq!(stopping.status, "stopping");
+        assert!(stopping.message.contains("权限不足"));
+        assert!(argfile.exists());
+        {
+            let state = manager
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(state.process_identity.is_some());
+        }
+
+        confirmed.store(true, Ordering::Relaxed);
+        wait_until(
+            || {
+                manager
+                    .snapshot()
+                    .is_some_and(|snapshot| !is_active_status(&snapshot.status))
+                    && manager
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .process_identity
+                        .is_none()
+                    && !argfile.exists()
+            },
+            "停止请求未在确认退出后收尾",
+        )
+        .await;
+        let terminal = manager.snapshot().expect("terminal snapshot");
+        assert_eq!(terminal.status, "stopped");
+        assert_eq!(
+            terminal
+                .diagnosis
+                .as_ref()
+                .map(|diagnosis| diagnosis.code.as_str()),
+            Some("user_stopped")
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn recovered_stop_rejects_reused_pid_and_terminates_verified_process() {
+        let mut command = Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command.spawn().expect("spawn external process");
+        let pid = child.id().expect("child pid");
+        let created_at = process_creation_time(pid).expect("process creation time");
+        let identity = ProcessIdentity { pid, created_at };
+        let reused_identity = ProcessIdentity {
+            pid,
+            created_at: created_at.wrapping_add(1),
+        };
+
+        assert!(matches!(
+            probe_attached_process(&identity),
+            ProcessProbe::Running(_)
+        ));
+        assert!(matches!(
+            probe_attached_process(&reused_identity),
+            ProcessProbe::Reused
+        ));
+        assert_eq!(
+            terminate_recovered_process(&reused_identity),
+            TerminateOutcome::AlreadyExitedOrReused
+        );
+        assert!(child.try_wait().expect("query external process").is_none());
+        assert_eq!(
+            terminate_recovered_process(&identity),
+            TerminateOutcome::Requested
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("terminated process wait timed out");
     }
 }

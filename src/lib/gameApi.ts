@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  GameArtifactKind,
   GameLaunchSnapshot,
   GameLogEntry,
   GameStatus,
@@ -55,6 +56,10 @@ export function getGameLogs() {
 
 export function stopGameProcess() {
   return invoke<boolean>("stop_game_process");
+}
+
+export function openGameArtifact(kind: GameArtifactKind) {
+  return invoke<void>("open_game_artifact", { kind });
 }
 
 export function subscribeGameProgress(

@@ -1,5 +1,4 @@
 export type ViewId =
-  | "home"
   | "instances"
   | "mods"
   | "modpacks"
@@ -32,37 +31,47 @@ export interface InstanceInput {
   modLoaderVersion: string;
 }
 
+export type JavaRuntimeSource = "managed" | "system" | "local" | "custom";
+
+export interface ManagedJava {
+  executable: string;
+  version: string;
+  majorVersion: number;
+  architecture: string;
+  vendor: string;
+  managed: boolean;
+  source: JavaRuntimeSource;
+  provider: string;
+  component: string;
+  available: boolean;
+  error: string | null;
+}
+
+export interface JavaInstallJob {
+  jobId: string;
+  majorVersion: number;
+  component: string | null;
+  stage: string;
+  message: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  error: string | null;
+  updatedAt: number;
+}
+
 export interface LauncherState {
   instances: ManagedInstance[];
   selectedInstanceId: string | null;
 }
 
-export interface Instance extends ManagedInstance {
-  englishName: string;
-  tagline: string;
-  art: string;
-  accent: string;
-  season: string;
-}
-
-export interface DownloadItem {
-  id: string;
-  title: string;
-  author: string;
-  summary: string;
-  category: string;
-  version: string;
-  downloads: string;
-  rating: string;
-  art: string;
-  badge?: string;
-  accent: string;
-}
+export type Instance = ManagedInstance;
 
 export interface ToastMessage {
   id: number;
   message: string;
   detail?: string;
+  tone?: "info" | "success" | "error";
 }
 
 export interface VanillaVersionSummary {
@@ -230,6 +239,16 @@ export type GameStatus =
   | "stopped"
   | "failed";
 
+export interface GameDiagnosis {
+  code: string;
+  title: string;
+  summary: string;
+  archivePath: string | null;
+  crashReportPath: string | null;
+}
+
+export type GameArtifactKind = "log" | "diagnostic" | "crash_report";
+
 export interface GameLaunchSnapshot {
   jobId: string;
   instanceId: string;
@@ -245,6 +264,8 @@ export interface GameLaunchSnapshot {
   exitCode: number | null;
   error: string | null;
   updatedAt: number;
+  sessionLogPath?: string | null;
+  diagnosis?: GameDiagnosis | null;
 }
 
 export interface GameLogEntry {

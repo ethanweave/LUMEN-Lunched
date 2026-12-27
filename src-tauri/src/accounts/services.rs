@@ -137,7 +137,8 @@ impl AuthServices {
                 .json::<XstsErrorResponse>()
                 .await
                 .ok()
-                .map(|body| body.xerr);
+                .and_then(|body| body.xerr)
+                .filter(|code| *code != 0);
             return Err(match xerr {
                 Some(code) => map_xsts_error(code),
                 None => format!("Xbox XSTS 授权失败（HTTP {}）", status.as_u16()),
@@ -225,6 +226,9 @@ impl AuthServices {
         if payload.access_token.trim().is_empty() {
             return Err("Minecraft 身份验证响应缺少访问令牌".to_string());
         }
+        if payload.expires_in == 0 {
+            return Err("Minecraft 身份验证响应缺少有效期".to_string());
+        }
         Ok(MinecraftToken {
             access_token: payload.access_token,
             expires_in_seconds: payload.expires_in.max(60),
@@ -254,7 +258,12 @@ impl AuthServices {
             .json()
             .await
             .map_err(|_| "Minecraft 所有权响应格式异常".to_string())?;
-        if payload.items.is_empty() {
+        if !payload.items.iter().any(|item| {
+            matches!(
+                item.name.to_ascii_lowercase().as_str(),
+                "game_minecraft" | "product_minecraft"
+            )
+        }) {
             return Err(
                 "Minecraft 游戏所有权验证阶段失败：该 Microsoft 账号未拥有 Minecraft: Java Edition，无法创建正版档案"
                     .to_string(),
@@ -314,10 +323,14 @@ pub fn map_xsts_error(code: u64) -> String {
     match code {
         2148916233 => "此 Microsoft 账号尚未创建 Xbox 档案，请先登录 Xbox 完成设置".to_string(),
         2148916235 => "Xbox Live 在当前国家或地区不可用，无法继续登录".to_string(),
-        2148916236 | 2148916237 => {
-            "此账号需要完成成年验证后才能使用 Xbox Live 与 Minecraft 服务".to_string()
-        }
+        2148916234 => "此 Microsoft 账号尚未接受 Xbox 服务条款，请先登录 Xbox 完成确认".to_string(),
+        2148916236 => "此账号需要完成成年验证后才能使用 Xbox Live 与 Minecraft 服务".to_string(),
+        2148916237 => "此账号已达到 Xbox 游玩时长限制或被阻止登录".to_string(),
         2148916238 => "这是儿童账号，需要由家庭组织者批准后才能继续登录".to_string(),
+        2148916227 => "此 Microsoft 账号因违反 Xbox 社区准则而被封禁，无法继续登录".to_string(),
+        2148916229 => {
+            "此账号的 Xbox 权限受到家长限制，需要家庭组织者允许后才能继续登录".to_string()
+        }
         _ => format!("Xbox XSTS 授权失败（XErr {code}）"),
     }
 }
@@ -332,7 +345,7 @@ fn map_xbox_live_status(status: u16) -> String {
 }
 
 fn choose_texture_url(textures: &[ProfileTexture]) -> Option<String> {
-    let chosen = textures
+    textures
         .iter()
         .find(|texture| {
             texture
@@ -340,8 +353,7 @@ fn choose_texture_url(textures: &[ProfileTexture]) -> Option<String> {
                 .as_deref()
                 .is_some_and(|state| state.eq_ignore_ascii_case("ACTIVE"))
         })
-        .or_else(|| textures.first());
-    chosen.and_then(|texture| sanitize_texture_url(&texture.url))
+        .and_then(|texture| sanitize_texture_url(&texture.url))
 }
 
 fn sanitize_texture_url(raw: &str) -> Option<String> {
@@ -434,6 +446,37 @@ mod tests {
         });
         assert_eq!(extract_minecraft_error_code(&value), None);
     }
+
+    #[test]
+    fn maps_xsts_account_restrictions_without_conflating_age_and_playtime() {
+        assert!(map_xsts_error(2148916236).contains("成年验证"));
+        assert!(map_xsts_error(2148916237).contains("游玩时长"));
+        assert!(map_xsts_error(2148916227).contains("封禁"));
+        assert!(map_xsts_error(2148916229).contains("家长"));
+        assert!(map_xsts_error(2148916234).contains("服务条款"));
+    }
+
+    #[test]
+    fn only_active_official_textures_are_selected() {
+        let inactive = ProfileTexture {
+            state: Some("INACTIVE".to_string()),
+            url: "https://textures.minecraft.net/texture/inactive".to_string(),
+        };
+        let active = ProfileTexture {
+            state: Some("ACTIVE".to_string()),
+            url: "http://textures.minecraft.net/texture/active".to_string(),
+        };
+        let untrusted = ProfileTexture {
+            state: Some("ACTIVE".to_string()),
+            url: "https://example.com/texture/active".to_string(),
+        };
+        assert_eq!(choose_texture_url(std::slice::from_ref(&inactive)), None);
+        assert_eq!(
+            choose_texture_url(&[inactive, active]).as_deref(),
+            Some("https://textures.minecraft.net/texture/active")
+        );
+        assert_eq!(choose_texture_url(&[untrusted]), None);
+    }
 }
 
 #[derive(Serialize)]
@@ -510,7 +553,7 @@ fn extract_xuid(claims: &[XboxUserClaim]) -> String {
 #[derive(Deserialize)]
 struct XstsErrorResponse {
     #[serde(rename = "XErr", default)]
-    xerr: u64,
+    xerr: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -530,7 +573,13 @@ struct MinecraftLoginResponse {
 #[derive(Deserialize)]
 struct EntitlementsResponse {
     #[serde(default)]
-    items: Vec<Value>,
+    items: Vec<EntitlementItem>,
+}
+
+#[derive(Deserialize)]
+struct EntitlementItem {
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]

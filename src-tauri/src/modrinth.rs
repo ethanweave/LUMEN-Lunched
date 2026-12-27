@@ -19,7 +19,7 @@ use zip::ZipArchive;
 
 pub const MOD_PROGRESS_EVENT: &str = "mod-install-progress";
 const API_BASE: &str = "https://api.modrinth.com/v2";
-const USER_AGENT: &str = "LUMEN-Launcher/0.6.0";
+const USER_AGENT: &str = concat!("LUMEN-Launcher/", env!("CARGO_PKG_VERSION"));
 const STATE_SCHEMA_VERSION: u32 = 1;
 const MOD_STATE_FILE: &str = ".lumen-mod-state.json";
 const MODS_DIRECTORY: &str = "mods";
@@ -823,12 +823,17 @@ impl ModrinthManager {
     ) -> Result<ResolvedPlan, String> {
         let instance = resolve_mod_instance(instances, instance_id)?;
         let (loader, loader_version) = require_loaded_mod_loader(&instance)?;
-        let installed_state = {
+        let (installed_state, pack_filenames) = {
             let _guard = self
                 .state_lock
                 .lock()
                 .map_err(|_| "Mod 状态锁暂时不可用".to_string())?;
-            load_mod_state(&mods_directory(&instance))?
+            let installed_state = load_mod_state(&mods_directory(&instance))?;
+            let pack_filenames = crate::modpacks::pack_owned_mod_files(&instance)?
+                .into_iter()
+                .map(|pack_mod| pack_mod.filename.to_ascii_lowercase())
+                .collect::<HashSet<_>>();
+            (installed_state, pack_filenames)
         };
         let target = self.get_version(version_id).await?;
         ensure_version_compatible(&instance, &target)?;
@@ -916,11 +921,17 @@ impl ModrinthManager {
                 should_download,
                 &installed_state.mods,
             ));
-            ensure_filename_available(
-                &planned[index].file.filename,
+            let destination_filename = planned[index]
+                .existing
+                .as_ref()
+                .map_or(&planned[index].file.filename, |existing| &existing.filename);
+            ensure_mod_destination_available(
+                &mods_directory(&instance),
+                destination_filename,
                 &project_id,
                 &installed_state.mods,
                 &planned[..index],
+                &pack_filenames,
             )?;
 
             for dependency in &version.dependencies {
@@ -1206,6 +1217,12 @@ impl ModrinthManager {
                             entry.project.title
                         ));
                     }
+                    Err(DownloadError::TimedOut(message)) => {
+                        return Err(format!(
+                            "下载 Mod「{}」超时：{message}",
+                            entry.project.title
+                        ));
+                    }
                     Err(DownloadError::Cancelled | DownloadError::Stopped) => {
                         return Err(format!("下载 Mod「{}」已中止", entry.project.title));
                     }
@@ -1263,6 +1280,10 @@ impl ModrinthManager {
             .lock()
             .map_err(|_| "Mod 状态锁暂时不可用".to_string())?;
         let mut persisted = load_mod_state(mods_dir)?;
+        let pack_filenames = crate::modpacks::pack_owned_mod_files(instance)?
+            .into_iter()
+            .map(|pack_mod| pack_mod.filename.to_ascii_lowercase())
+            .collect::<HashSet<_>>();
         let planned_project_ids = resolved
             .entries
             .iter()
@@ -1302,7 +1323,14 @@ impl ModrinthManager {
                     .map(|existing| existing.filename.clone())
                     .unwrap_or_else(|| entry.file.filename.clone())
             };
-            ensure_filename_available(&filename, &entry.project.id, &persisted.mods, &[])?;
+            ensure_mod_destination_available(
+                mods_dir,
+                &filename,
+                &entry.project.id,
+                &persisted.mods,
+                &[],
+                &pack_filenames,
+            )?;
         }
 
         let mut changed_files: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1786,6 +1814,36 @@ fn ensure_filename_available(
     Ok(())
 }
 
+fn ensure_mod_destination_available(
+    mods_dir: &Path,
+    filename: &str,
+    project_id: &str,
+    installed: &BTreeMap<String, InstalledMod>,
+    planned: &[PlannedEntry],
+    pack_filenames: &HashSet<String>,
+) -> Result<(), String> {
+    ensure_filename_available(filename, project_id, installed, planned)?;
+    if pack_filenames.contains(&filename.to_ascii_lowercase()) {
+        return Err(format!(
+            "Mod 文件名冲突：{filename} 由整合包管理，不能安装同名 Modrinth 模组"
+        ));
+    }
+    let owns_existing_filename = installed
+        .get(project_id)
+        .is_some_and(|existing| existing.filename.eq_ignore_ascii_case(filename));
+    if !owns_existing_filename {
+        for path in [mods_dir.join(filename), disabled_path(mods_dir, filename)] {
+            if fs::symlink_metadata(&path).is_ok() {
+                return Err(format!(
+                    "目标文件已存在且未由 LUMEN 跟踪：{}；为避免覆盖用户文件，已取消安装",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_planned_entry(
     project: ModProject,
@@ -2173,12 +2231,7 @@ impl ModrinthManager {
         }
         let pack_filenames = pack_mods_by_name.keys().cloned().collect::<HashSet<_>>();
         let allow_external_mods = crate::prism_import::allows_external_mods(&instance);
-        validate_mods_directory_layout(
-            &mods_dir,
-            &state,
-            &pack_filenames,
-            allow_external_mods,
-        )?;
+        validate_mods_directory_layout(&mods_dir, &state, &pack_filenames, allow_external_mods)?;
         let mut records =
             load_enabled_jar_records(&instance, &state, &HashSet::new(), allow_external_mods)?;
         let (loader, loader_version) = require_loaded_mod_loader(&instance)?;
@@ -2382,9 +2435,8 @@ fn load_external_jar_records(
             continue;
         }
         let path = entry.path();
-        let metadata = inspect_mod_jar_for_loader(&path, loader).map_err(|error| {
-            format!("导入的外部 Mod「{name}」元数据无效：{error}")
-        })?;
+        let metadata = inspect_mod_jar_for_loader(&path, loader)
+            .map_err(|error| format!("导入的外部 Mod「{name}」元数据无效：{error}"))?;
         validate_jar_constraints(
             &metadata,
             &name,
@@ -4596,5 +4648,78 @@ side="BOTH"
         )
         .unwrap_err()
         .contains("不兼容"));
+    }
+
+    #[test]
+    fn rejects_pack_owned_and_untracked_existing_mod_destinations() {
+        let root = TempRoot::new("destination-conflicts");
+        let mods_dir = root.path.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        let installed = BTreeMap::from([(
+            "P_OWNED".to_string(),
+            InstalledMod {
+                project_id: "P_OWNED".to_string(),
+                version_id: "V_OLD".to_string(),
+                slug: "owned".to_string(),
+                title: "Owned".to_string(),
+                version_number: "1".to_string(),
+                filename: "owned.jar".to_string(),
+                enabled: true,
+                sha1: "a".repeat(40),
+                sha512: "b".repeat(128),
+                size: 1,
+                icon_url: None,
+                installed_at: 1,
+                dependencies: Vec::new(),
+            },
+        )]);
+
+        fs::write(mods_dir.join("pack-owned.jar"), b"pack").unwrap();
+        let pack_filenames = HashSet::from(["pack-owned.jar".to_string()]);
+        let error = ensure_mod_destination_available(
+            &mods_dir,
+            "pack-owned.jar",
+            "P_NEW",
+            &installed,
+            &[],
+            &pack_filenames,
+        )
+        .unwrap_err();
+        assert!(error.contains("整合包管理"));
+
+        fs::write(mods_dir.join("manual.jar"), b"manual").unwrap();
+        let error = ensure_mod_destination_available(
+            &mods_dir,
+            "manual.jar",
+            "P_NEW",
+            &installed,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("未由 LUMEN 跟踪"));
+
+        fs::write(mods_dir.join("other.jar.disabled"), b"disabled").unwrap();
+        let error = ensure_mod_destination_available(
+            &mods_dir,
+            "other.jar",
+            "P_NEW",
+            &installed,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("未由 LUMEN 跟踪"));
+
+        fs::write(mods_dir.join("owned.jar"), b"old-version").unwrap();
+        ensure_mod_destination_available(
+            &mods_dir,
+            "owned.jar",
+            "P_OWNED",
+            &installed,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
     }
 }

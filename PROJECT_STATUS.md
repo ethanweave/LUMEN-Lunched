@@ -2,59 +2,110 @@
 
 ## 当前基线
 
-- 版本：`0.8.0`
-- Forge 0.8.0 功能与既有 Vanilla、Fabric、Quilt、Modrinth 和整合包能力保持不变。
-- Microsoft 账号默认登录方式：Authorization Code Flow + PKCE，系统浏览器授权 + localhost 回调。
-- 备用登录方式：Device Code Flow。
-- Refresh Token：仅保存到 Windows Credential Manager。
+- 产品基线版本：`1.0.0`。
+- 当前开发阶段：Phase 2 五页界面、Phase 2.4A 可靠性修复与 v1.0.0 未签名 Windows x64 便携包均已完成；GitHub Release 资产状态以仓库 Releases 为准。
+- 当前界面包含实例、Mods、整合包、下载与设置五个主页面。
+- 当前源码没有新增 Mock 页面或演示实例；首次启动的实例库为空。
+- 既有 0.9.0、0.10.0、0.10.0-final 与 0.10.0-Phase2 发行包仅作为不可变历史交付，不应覆盖。
 
-## Microsoft 登录实现状态
+## Phase 2 已完成项（0.10.0 历史，并入 1.0.0）
 
-已实现并经自动化验证：
+### Design System
 
-- `consumers` 授权端点、S256 PKCE、随机 state 与一次性授权码交换。
-- 系统默认浏览器自动打开与重试。
-- IPv4/IPv6 回环监听、`http://localhost:{port}/callback`、Host/state/重复参数校验和 10 分钟超时。
-- 授权成功后复用现有 Xbox Live、XSTS、Minecraft Services、游戏所有权与 Profile 链路。
-- Token 交换失败、用户拒绝、取消、超时、浏览器打开失败、state 错误和网络错误的明确提示与清理。
-- 授权完成后的主窗口聚焦和登录弹窗自动关闭。
-- `LUMEN_MICROSOFT_CLIENT_ID` 编译期注入；运行时覆盖优先级高于编译期值。
-- 普通用户界面不再显示 Client ID 手动配置流程。
+- 已用统一中性色 Tokens 替换旧深色绿色视觉体系，建立 Light 与 Dark 两套语义颜色。
+- 默认主题为 System；Light、Dark、System 三态选择持久化到 `localStorage`，选择后立即应用并在重启后恢复。
+- System 模式监听 `prefers-color-scheme` 变化；首次绘制前由 `index.html` 写入主题结果，主窗口初始隐藏，前端应用主题后再显示，避免明显闪白或闪黑。
+- 监听 Windows `prefers-reduced-motion`，系统开启减少动态效果时禁用界面过渡并在设置页如实显示状态。
+- 改为 Segoe UI Variable、Microsoft YaHei UI 与 Cascadia Code 系统字体栈；移除 Manrope、Noto Sans SC、Fontsource 相关依赖与许可文件。
+- 移除旧主页、全屏场景背景、动态粒子、底栏、探索精选、装饰性英文副标题、营销文案与旧版预览截图。
+- 清除未接线的“默认内存、启动后隐藏、自动检查更新、检查更新”等伪设置；设置页只保留真实主题、动效、账号、Java 与应用信息能力。
 
-真实账号验收进度：
+### Main UI 与 Core UX
 
-- LUMEN 自有 Client ID：`f9f983dc-c679-4528-b2ea-76230e429351`。
-- 已在 Entra 配置仅个人 Microsoft 账户、公共客户端/本机平台、`http://localhost/callback` 和“允许公共客户端流”；未创建 Client Secret。
-- 独立 Auth Test Release 已嵌入该 Client ID，位于 `outputs/LUMEN-Launcher-0.8.0-AuthTest-Windows-x64/`，SHA-256 为 `B064C8400A89A9D9CF09CEE88B9586F934DFEAB0C36A41E1B87A54C23BAAA675`。
-- 使用真实 Microsoft 账号验证了浏览器登录、localhost 回调、Token 交换、Xbox Live 与 XSTS。
-- Minecraft Services `authentication/login_with_xbox` 返回 403。Minecraft 官方 [Java Edition Game Service API Review or Application Process](https://help.minecraft.net/hc/en-us/articles/16254801392141-New-Java-Edition-Game-Service-API-Review-or-Application-Process)确认新应用必须经人工审核并加入允许列表；审核通过前无法继续 Profile、所有权、Refresh Token 保存及游戏启动验收。
-- 失败路径未保存账号元数据或 Refresh Token；现有 0.8.0 正式发行包保持不变。
+- 导航收敛为实例、Mods、整合包、下载、设置五页。
+- 实例页使用中性实例库布局，支持空状态、创建、编辑、删除、搜索、加载器筛选、排序、直接启动与真实运行状态。
+- 实例创建与编辑仍保存到独立实例目录，支持 Minecraft 版本、内存、Vanilla/Fabric/Quilt/Forge、Loader 版本与 Java Runtime。
+- 旧实例种子数据已移除，新增空实例库测试；已有用户数据仍按实例目录加载，不会因升级自动删除。
+- 启动入口合并到实例卡片；真实启动流程继续使用现有参数解析、Java 选择、认证身份、进程监控与互斥锁，不创建第二套启动实现。
+- 启动窗口保留真实阶段、实时日志、退出码、收起、停止、重新启动与诊断入口。
 
-## 需要用户在 Microsoft 网页完成
+### Functional Polish
 
-1. 打开 [Azure 应用注册](https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade) 或 [Microsoft Entra 管理中心](https://entra.microsoft.com/)，为 LUMEN 注册自己的应用。
-2. 支持的账户类型选择包含个人 Microsoft 账户的选项。`consumers` 端点用于个人账号登录。
-3. 在“身份验证”中添加平台 `Mobile and desktop applications`，重定向 URI 填写 `http://localhost/callback`。
-4. 将“允许公共客户端流”设为“是”，不要创建 Client Secret。
-5. OAuth 请求使用 `XboxLive.signin offline_access`。按 [官方应用注册说明](https://aka.ms/AppRegInfo) 核对应用配置。
-6. 不要把其他启动器的 Client ID 填入 LUMEN。
-7. 向 [Minecraft 官方应用审核页面](https://aka.ms/mce-reviewappid) 提交 LUMEN 自己的应用审核。Entra 注册成功不代表 Minecraft Services 已授权，审核通过前可能返回 `Invalid app registration`。
+- 账号管理保留系统浏览器 PKCE 主流程与 Device Code 备用流程，支持添加、切换、刷新、重新登录和退出。
+- 账号、Java、Mods、整合包与 Vanilla 下载页面已改用中性组件与功能性文案，原有真实 Tauri 命令和事件协议保持不变。
+- 下载页继续使用 Mojang 官方版本清单并绑定选定实例，显示真实进度、取消与复验状态。
+- Mods 页继续校验当前 Minecraft 版本、Loader、依赖、冲突与 JAR 哈希，支持启用、禁用与删除。
+- 整合包页继续支持 Modrinth 搜索、安装、更新、本地导入与 `.mrpack` 导出。
+- Java 设置继续支持系统检测、本地注册、Mojang/Adoptium 安装、取消、损坏识别与实例引用保护。
+- 移除 2.8 MB 以上的旧场景图片、原图生成源码及失效字体声明，为发行体积目标释放余量。
 
-## 当前外部阻塞与后续验收
+### 文档与许可
 
-1. 使用 LUMEN 自有 Client ID 向 <https://aka.ms/mce-reviewappid> 提交 Minecraft Java Edition 第三方启动器应用审核，并等待加入允许列表；提交材料应如实说明 LUMEN 是独立 Rust/Tauri 启动器，不冒用其他启动器身份。
-2. 审核通过后重新运行现有 Auth Test Release，继续验证：
-   - Minecraft Services 身份认证
-   - Minecraft Profile 与游戏所有权
-   - Refresh Token 安全保存及重启自动刷新
-   - 使用真实正版账号启动并进入游戏世界
-3. 在 Minecraft Services 明确允许之前，不改用其他启动器的 Client ID，也不通过切换非公开端点绕过应用审核。
+- README 已改为当前五页结构、真实能力、开发验证和发行边界。
+- 第三方声明已移除 Manrope、Noto Sans SC、Three.js、Playwright 与 `art-source`；补充了 WebView2Loader、MPL-2.0 源码获取与完整锁定依赖许可说明。
+- 文档、示例命令和状态文件不记录具体 Microsoft 应用标识。
 
-## 当前验证
+## Phase 2.4A 可靠性修复
 
-- Rust：`86 passed / 0 failed / 8 ignored`
-- 认证测试包含真实 localhost HTTP 回调、实际 `oauth2` 授权码 Token 请求体、取消、超时、拒绝授权、交换失败与完整模拟认证链。
-- 错误处理会区分网络超时、连接和请求传输失败，并能从服务端 `errorMessage` 中安全识别 `Invalid app registration`；原始服务端文本和凭据不会显示或写入日志。
-- 前端：`tsc --noEmit` 与 Vite 生产构建通过。
-- 桌面端：带 LUMEN Client ID 的 `pnpm tauri build --no-bundle` 成功，release EXE 可正常启动并完成真实 Microsoft 到 Minecraft Services 的认证尝试。
-- 模拟测试结果不计为真实 Microsoft 或 Minecraft 账号认证成功。
+- 启动准备从账号身份请求、Mod/Java 校验和启动参数生成开始即持有实例操作保护；准备期间禁止修改或删除实例、Mod 与绑定 Java Runtime，并有并发命令回归测试。
+- 整合包更新与游戏启动、实例运行变更共享现有生命周期保护；运行中禁止覆盖或改写相关文件，竞态失败会释放保留并给出明确状态。
+- Vanilla/Forge/Java 下载链路支持连接、读取与响应总超时以及分块取消；Forge 安装器支持超时/取消与进程树终止；解压过程增加取消检查点；取消会清理 staging，原子提交失败保留原文件，超时与普通错误分类明确。
+- 游戏进程改为保持挂起直至会话快照持久化成功，失败时终止子进程并释放状态；恢复使用 PID 与进程创建时间联合校验，损坏或缺失进程身份会明确结算，仍运行的真实 Minecraft 不会被误判为已停止，停止前再次验证身份。
+- 损坏的 `instance.json` 被单独隔离并记录错误，不自动覆盖或删除原字节，其他正常实例继续加载；实例配置更新采用原子替换。
+
+## 保留的第一阶段真实能力
+
+- Minecraft Launch Core：Vanilla、Fabric、Quilt、Forge 的真实安装、校验与启动。
+- Microsoft 正版身份：系统浏览器 PKCE、Xbox Live、XSTS、Minecraft Services、所有权与 Profile；Refresh Token 仅进入 Windows Credential Manager。
+- Java Runtime：系统与本地探测、Mojang/Adoptium 下载、校验、恢复、引用保护与实例绑定。
+- Modrinth Mods：兼容性、依赖计划、SHA-1/SHA-512、大小、JAR 约束、启停与删除保护。
+- 整合包：`.mrpack` 安全解析、安装、更新备份、保留用户文件、导入与导出。
+- 游戏进程：持久化快照、PID 创建时间校验、重启恢复、安全停止、日志轮转、脱敏归档与基础诊断。
+
+## 验证状态
+
+### 第一阶段基线
+
+- 0.10.0 基线的完整测试记录为 Rust 默认测试 `127 passed / 0 failed / 10 ignored`。
+- 第一阶段真实回归覆盖 Vanilla 1.21.1/1.5.2、Fabric、Quilt、Forge、Modrinth Mod 与整合包加载。
+- 第一阶段完成过真实 Microsoft 正版账号认证、Refresh Token 重启恢复与 Forge 单人世界启动。
+- 0.10.0 与 0.10.0-final 发行包分别完成文件哈希、版本号、便携内容与桌面启动验证。
+- 上述结果属于 0.10.0 与 Phase 2 历史基线；v1.0.0 的独立验证见下方，历史真实账号与 Minecraft 启动结果不自动等同于新构建验收。
+
+### Phase 2 最终验证
+
+- 五个主页面、核心弹窗、加载与错误状态已在真实 Tauri 窗口中检查，覆盖 Light、Dark、System 与最小窗口尺寸；修改后再次核对设置、主题与启动窗口。
+- 最终 `pnpm exec tsc --noEmit`、`pnpm build`、`git diff --check` 与单线程 Rust 全量测试完成；Rust 结果为 `127 passed / 0 failed / 10 ignored`。构建保留既有的 `@tauri-apps/api/core` 动态/静态导入提示与 `prism_import.rs` 未使用函数警告。
+- 从 Phase 2 ZIP 解压后的 EXE 实际启动真实桌面窗口，恢复真实 Microsoft 正版账号状态，验证深色主题并恢复 System。
+- 同一解压版 EXE 真实启动 Forge `52.1.22` / Minecraft `1.21.1`，捕获 `ModLauncher`、Forge 初始化、OpenGL、OpenAL 与纹理加载日志，游戏窗口响应对应实例；通过 LUMEN 停止后 Java 进程退出，会话 `status` 为 `stopped`，诊断为 `user_stopped`，脱敏 JSONL 日志落盘。
+- ZIP 大小 `9,532,791` 字节，满足 20 MB 以内目标及其余量检查；EXE 文件版本与产品版本均为 `0.10.0`，并确认内嵌 LUMEN 公开 Microsoft 应用标识。
+
+### Phase 2.4A / v1.0.0 最终验证
+
+- Rust 全量目标测试：`146 passed / 0 failed / 10 ignored`；覆盖启动准备并发修改与删除 Java、运行中整合包更新、下载等待/解压取消、Forge 安装器超时与取消、取消清理 staging、失败提交保留原文件、进程创建后会话保存失败、PID 复用、损坏与正常实例混合加载及多命令并发保护。
+- `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets` 退出码为 0，仍报告 37 条既有 warning（23 条为重复诊断）；`cargo fmt --manifest-path src-tauri/Cargo.toml --check` 退出码为 1，唯一差异位于本轮未修改的既有文件 `src-tauri/src/prism_import.rs`。
+- `tsc --noEmit` 与 Vite Release 构建通过；Vite 保留既有的 `@tauri-apps/api/core` 静态/动态混合导入提示。`git diff --check` 退出码为 0，仅出现既有行尾转换提示。
+- 带公开 Microsoft 应用标识的 `tauri build --no-bundle --ci` 构建通过；`lumen-launcher.exe` 文件版本与产品版本均为 `1.0.0`，标识嵌入校验通过，Authenticode 为 `NotSigned`。
+- 新 ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致；解压版 EXE 在真实桌面打开可见 `LUMEN Launcher` Tauri 窗口，保持运行并以正常窗口关闭退出码 0，现有 `%APPDATA%\com.lumen.launcher` 文件计数与最新修改时间保持不变。
+- Phase 2.4A 真实验证使用隔离数据副本与隔离测试身份 `RuntimeProbe`：Vanilla 1.21.1、1.5.2 与 Forge 1.21.1（Entity Culling）真实启动和停止通过；通过终止测试宿主模拟 Launcher 崩溃后，Release 桌面版成功重连仍在运行的 Minecraft，停止后会话为 `stopped` / `user_stopped`，日志序号连续唯一。上述结果不等同于 v1.0.0 真实正版账号交互登录验收，v1.0.0 本轮未重新执行该交互链路。
+
+## 发行与签名状态
+
+- 当前没有可用的受信任代码签名证书，签名环境变量与证书配置均未建立。
+- v1.0.0 便携目录：`outputs/LUMEN-Launcher-1.0.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.0.0-Windows-x64.zip`；校验清单：`outputs/SHA256SUMS-1.0.0.txt`。
+- v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。
+- v1.0.0 仅发布未签名 Windows x64 便携包，未生成 MSI/NSIS 安装器；解压版 EXE 的 Authenticode 状态为 `NotSigned`，不得标记为已签名 Release。
+- v1.0.0 便携包包含 EXE、WebView2Loader.dll、README.txt、THIRD_PARTY_NOTICES.md、Lucide ISC 许可、Microsoft WebView2 许可，以及按锁定依赖生成的完整第三方许可正文与 MPL-2.0 源码获取信息。
+- 历史 0.10.0 与 0.10.0-final EXE 的 Authenticode 状态为 `NotSigned`。
+- Phase 2 便携目录：`outputs/LUMEN-Launcher-0.10.0-Phase2-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-0.10.0-Phase2-Windows-x64.zip`；校验清单：`outputs/SHA256SUMS-0.10.0-Phase2.txt`。
+- Phase 2 EXE 大小 `31,683,584` 字节，SHA-256 为 `e90ffb6bb616523965ba10c5398599158f02994592205a7432717c46235551ce`；ZIP SHA-256 为 `76adcef9972c86462db146480b265292db86aa35ee1136162ba628bf3cd57760`。
+- 解压版 Phase 2 EXE 的 Authenticode 状态为 `NotSigned`；本次为未签名交付包，不得标记为已签名 Release。
+- 既有 `outputs/LUMEN-Launcher-0.9.0-Windows-x64.zip`、`outputs/LUMEN-Launcher-0.10.0-Windows-x64*`、`outputs/LUMEN-Launcher-0.10.0-Phase2-Windows-x64*` 与既有校验文件保持不变。
+- 后续若需发布已签名安装包，必须先获得受信任 Windows 代码签名证书，完成 EXE/安装器签名与时间戳，并通过 `Get-AuthenticodeSignature` 验证为有效。
+
+## 当前边界
+
+- 不支持 NeoForge、CurseForge、离线账号、自定义认证服务器、内置 Client Secret 或游戏内自动登录。
+- 不提供跨 Minecraft 版本或跨 Loader 整合包迁移、云端同步、自动更新通道或跨会话日志分析。
+- 当前不包含资源包、Shader、世界存档或独立实例概览详情页。
+- 下载页处理 Vanilla 安装任务，不提供全局暂停、历史下载队列或跨重启继续下载。

@@ -1,23 +1,43 @@
-use futures_util::StreamExt;
+use crate::instances::ManagedInstance;
+use crate::vanilla::download::{
+    download_task, fetch_bytes_with_retry, normalize_sha1, safe_relative_path, write_atomic_json,
+    DownloadControl, DownloadError, FileKind, FileTask,
+};
+use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 use zip::ZipArchive;
 
+pub const JAVA_INSTALL_PROGRESS_EVENT: &str = "java-install-progress";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const DOWNLOAD_ATTEMPTS: usize = 3;
+const RUNTIME_DOWNLOAD_CONCURRENCY: usize = 8;
 const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+const MOJANG_RUNTIME_INDEX_URL: &str =
+    "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+const RUNTIME_METADATA_FILE: &str = "lumen-runtime.json";
+const LOCAL_RUNTIME_REGISTRY_FILE: &str = "runtimes.json";
+const LOCAL_RUNTIME_SCHEMA_VERSION: u32 = 1;
+const MANAGED_RUNTIME_SCHEMA_VERSION: u32 = 1;
+const MAX_RUNTIME_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RUNTIME_INDEX_BYTES: usize = 4 * 1024 * 1024;
+
+static NEXT_JAVA_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +49,10 @@ pub struct ManagedJava {
     pub vendor: String,
     pub managed: bool,
     pub source: String,
+    pub provider: String,
+    pub component: String,
+    pub available: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,27 +68,133 @@ pub struct JavaProgress {
 
 pub type JavaProgressCallback = Arc<dyn Fn(JavaProgress) + Send + Sync>;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaInstallJob {
+    pub job_id: String,
+    pub major_version: u32,
+    pub component: Option<String>,
+    pub stage: String,
+    pub message: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub error: Option<String>,
+    pub updated_at: u64,
+}
+
+struct JavaOperationState {
+    running: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    job: Option<JavaInstallJob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagedRuntimeMetadata {
+    schema_version: u32,
+    provider: String,
+    component: String,
+    version: String,
+    major_version: u32,
+    architecture: String,
+    manifest_sha1: String,
+    installed_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalRuntimeRecord {
+    executable: String,
+    added_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalRuntimeRegistry {
+    schema_version: u32,
+    runtimes: Vec<LocalRuntimeRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeIndex {
+    #[serde(rename = "windows-x64")]
+    windows_x64: HashMap<String, Vec<MojangRuntimeIndexEntry>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeIndexEntry {
+    manifest: Option<MojangDownloadFile>,
+    availability: Option<MojangAvailability>,
+    version: Option<MojangRuntimeVersion>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangAvailability {
+    progress: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeVersion {
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MojangDownloadFile {
+    sha1: String,
+    size: u64,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangComponentManifest {
+    files: HashMap<String, MojangManifestEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangManifestEntry {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    executable: bool,
+    downloads: Option<MojangManifestDownloads>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangManifestDownloads {
+    raw: Option<MojangDownloadFile>,
+}
+
 #[derive(Clone)]
 pub struct JavaManager {
     managed_root: PathBuf,
     client: Client,
     operation_lock: Arc<tokio::sync::Mutex<()>>,
+    operation: Arc<Mutex<JavaOperationState>>,
 }
 
 impl JavaManager {
     pub fn new(app_data_root: PathBuf) -> Self {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(45))
             .timeout(Duration::from_secs(600))
             .redirect(reqwest::redirect::Policy::limited(10))
             .user_agent(format!("LUMEN-Launcher/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| Client::new());
-        Self {
+        let manager = Self {
             managed_root: app_data_root.join("shared").join("java"),
             client,
             operation_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
+            operation: Arc::new(Mutex::new(JavaOperationState {
+                running: false,
+                cancel: None,
+                job: None,
+            })),
+        };
+        manager.cleanup_stale_staging();
+        manager
     }
 
     #[allow(dead_code)]
@@ -87,18 +217,55 @@ impl JavaManager {
             .unwrap_or_else(|| required_major_from_version_id(version_id))
     }
 
+    pub fn required_component(version_json: &Value) -> Option<String> {
+        let raw = version_json
+            .pointer("/javaVersion/component")
+            .and_then(Value::as_str)?
+            .trim();
+        if raw.is_empty()
+            || raw.len() > 128
+            || !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+        Some(raw.to_string())
+    }
+
     pub fn inspect_executable(path: &Path) -> Result<ManagedJava, String> {
         let executable = resolve_java_executable(path)?;
         inspect_resolved_executable(&executable, false, "custom")
     }
 
-    pub fn detect_matching(major_version: u32) -> Result<Option<ManagedJava>, String> {
+    pub fn detect_matching(
+        &self,
+        major_version: u32,
+        component: Option<&str>,
+    ) -> Result<Option<ManagedJava>, String> {
         if major_version == 0 {
             return Err("Java 主版本要求无效".to_string());
         }
-        for candidate in managed_executables_for_roots(&default_managed_roots()) {
-            if let Ok(runtime) = inspect_resolved_executable(&candidate, true, "managed") {
+        for candidate in self.managed_runtime_directories()? {
+            if let Ok(executable) = find_java_executable(&candidate) {
+                if let Ok(mut runtime) = inspect_resolved_executable(&executable, true, "managed") {
+                    if runtime.major_version == major_version {
+                        self.enrich_managed_runtime(&mut runtime);
+                        return Ok(Some(runtime));
+                    }
+                }
+            }
+        }
+        for record in self.load_local_runtime_records()? {
+            if let Ok(mut runtime) = Self::inspect_executable(Path::new(&record.executable)) {
                 if runtime.major_version == major_version {
+                    runtime.managed = false;
+                    runtime.source = "local".to_string();
+                    runtime.provider = "local".to_string();
+                    runtime.component = component
+                        .map(str::to_string)
+                        .or_else(|| official_component_for_major(major_version).map(str::to_string))
+                        .unwrap_or_default();
                     return Ok(Some(runtime));
                 }
             }
@@ -107,6 +274,11 @@ impl JavaManager {
             if let Ok(mut runtime) = inspect_resolved_executable(&candidate, false, "system") {
                 if runtime.major_version == major_version {
                     runtime.source = "system".to_string();
+                    runtime.provider = "system".to_string();
+                    runtime.component = component
+                        .map(str::to_string)
+                        .or_else(|| official_component_for_major(major_version).map(str::to_string))
+                        .unwrap_or_default();
                     return Ok(Some(runtime));
                 }
             }
@@ -114,30 +286,79 @@ impl JavaManager {
         Ok(None)
     }
 
-    pub fn list_runtimes(&self) -> Vec<ManagedJava> {
+    pub fn list_runtimes(&self) -> Result<Vec<ManagedJava>, String> {
         let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for candidate in managed_executables_for_roots(&[self.managed_root.clone()]) {
-            if let Ok(runtime) = inspect_resolved_executable(&candidate, true, "managed") {
-                if seen.insert(normalized_path_key(&runtime.executable)) {
-                    result.push(runtime);
+        let mut seen = HashSet::new();
+
+        for directory in self.managed_runtime_directories()? {
+            let metadata = read_runtime_metadata(&directory).ok();
+            match find_java_executable(&directory)
+                .and_then(|executable| inspect_resolved_executable(&executable, true, "managed"))
+            {
+                Ok(mut runtime) => {
+                    self.enrich_managed_runtime(&mut runtime);
+                    if seen.insert(normalized_path_key(&runtime.executable)) {
+                        result.push(runtime);
+                    }
+                }
+                Err(error) => {
+                    let expected = directory.join("bin").join(java_executable_name());
+                    if seen.insert(normalized_path_key(&expected)) {
+                        result.push(unavailable_managed_runtime(
+                            &directory,
+                            metadata.as_ref(),
+                            error,
+                        ));
+                    }
                 }
             }
         }
+
+        for record in self.load_local_runtime_records()? {
+            let path = PathBuf::from(&record.executable);
+            match Self::inspect_executable(&path) {
+                Ok(mut runtime) => {
+                    let key = normalized_path_key(&runtime.executable);
+                    if seen.insert(key) {
+                        runtime.managed = false;
+                        runtime.source = "local".to_string();
+                        runtime.provider = "local".to_string();
+                        runtime.component = official_component_for_major(runtime.major_version)
+                            .unwrap_or_default()
+                            .to_string();
+                        result.push(runtime);
+                    }
+                }
+                Err(error) => {
+                    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen.insert(normalized_path_key(&canonical)) {
+                        result.push(unavailable_local_runtime(&canonical, error));
+                    }
+                }
+            }
+        }
+
         for candidate in system_java_candidates() {
-            if let Ok(runtime) = inspect_resolved_executable(&candidate, false, "system") {
+            if let Ok(mut runtime) = inspect_resolved_executable(&candidate, false, "system") {
                 if seen.insert(normalized_path_key(&runtime.executable)) {
+                    runtime.source = "system".to_string();
+                    runtime.provider = "system".to_string();
+                    runtime.component = official_component_for_major(runtime.major_version)
+                        .unwrap_or_default()
+                        .to_string();
                     result.push(runtime);
                 }
             }
         }
         result.sort_by(|left, right| {
             right
-                .major_version
-                .cmp(&left.major_version)
+                .available
+                .cmp(&left.available)
+                .then_with(|| right.managed.cmp(&left.managed))
+                .then_with(|| right.major_version.cmp(&left.major_version))
                 .then_with(|| left.executable.cmp(&right.executable))
         });
-        result
+        Ok(result)
     }
 
     pub async fn ensure_runtime(
@@ -147,8 +368,28 @@ impl JavaManager {
         custom_path: &str,
         progress: JavaProgressCallback,
     ) -> Result<ManagedJava, String> {
+        self.ensure_runtime_cancellable(
+            version_json,
+            version_id,
+            custom_path,
+            Arc::new(AtomicBool::new(false)),
+            progress,
+        )
+        .await
+    }
+
+    async fn ensure_runtime_cancellable(
+        &self,
+        version_json: &Value,
+        version_id: &str,
+        custom_path: &str,
+        cancel: Arc<AtomicBool>,
+        progress: JavaProgressCallback,
+    ) -> Result<ManagedJava, String> {
         let _operation = self.operation_lock.lock().await;
         let required = Self::required_major(version_json, version_id);
+        let component = Self::required_component(version_json)
+            .or_else(|| official_component_for_major(required).map(str::to_string));
         progress(JavaProgress {
             major_version: required,
             stage: "resolving".to_string(),
@@ -161,7 +402,7 @@ impl JavaManager {
         if !custom.is_empty() {
             let mut runtime = Self::inspect_executable(Path::new(custom))
                 .map_err(|error| format!("自定义 Java 路径不可用：{error}"))?;
-            if runtime.major_version < required {
+            if runtime.major_version != required {
                 return Err(format!(
                     "自定义 Java 版本不符合要求：Minecraft {version_id} 需要 Java {required}，当前为 Java {}",
                     runtime.major_version
@@ -182,7 +423,7 @@ impl JavaManager {
             return Ok(runtime);
         }
 
-        if let Some(runtime) = self.find_matching_managed(required) {
+        if let Some(runtime) = self.find_matching_managed(required)? {
             progress(JavaProgress {
                 major_version: required,
                 stage: "ready".to_string(),
@@ -192,7 +433,7 @@ impl JavaManager {
             });
             return Ok(runtime);
         }
-        if let Ok(Some(runtime)) = Self::detect_matching(required) {
+        if let Some(runtime) = self.detect_matching(required, component.as_deref())? {
             progress(JavaProgress {
                 major_version: required,
                 stage: "ready".to_string(),
@@ -206,23 +447,330 @@ impl JavaManager {
             return Ok(runtime);
         }
 
-        self.install_managed_runtime(required, progress).await
+        self.install_managed_runtime(required, component, cancel, progress)
+            .await
     }
 
-    fn find_matching_managed(&self, major_version: u32) -> Option<ManagedJava> {
-        for candidate in managed_executables_for_roots(&[self.managed_root.clone()]) {
-            if let Ok(runtime) = inspect_resolved_executable(&candidate, true, "managed") {
-                if runtime.major_version == major_version {
-                    return Some(runtime);
+    fn find_matching_managed(&self, major_version: u32) -> Result<Option<ManagedJava>, String> {
+        for directory in self.managed_runtime_directories()? {
+            if let Ok(executable) = find_java_executable(&directory) {
+                if let Ok(mut runtime) = inspect_resolved_executable(&executable, true, "managed") {
+                    if runtime.major_version == major_version {
+                        self.enrich_managed_runtime(&mut runtime);
+                        return Ok(Some(runtime));
+                    }
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     async fn install_managed_runtime(
         &self,
         major_version: u32,
+        component: Option<String>,
+        cancel: Arc<AtomicBool>,
+        progress: JavaProgressCallback,
+    ) -> Result<ManagedJava, String> {
+        let component =
+            component.or_else(|| official_component_for_major(major_version).map(str::to_string));
+        if let Some(component) = component {
+            return self
+                .install_mojang_runtime(major_version, &component, cancel, progress)
+                .await;
+        }
+        self.install_adoptium_runtime(major_version, cancel, progress)
+            .await
+    }
+
+    async fn install_mojang_runtime(
+        &self,
+        major_version: u32,
+        component: &str,
+        cancel: Arc<AtomicBool>,
+        progress: JavaProgressCallback,
+    ) -> Result<ManagedJava, String> {
+        validate_runtime_component(component)?;
+        fs::create_dir_all(&self.managed_root)
+            .map_err(|error| format!("创建 Java 管理目录失败：{error}"))?;
+
+        let target = self
+            .managed_root
+            .join(format!("mojang-{component}-win-x64"));
+        if target.exists() && !target.is_dir() {
+            return Err("Java Runtime 目标路径被非目录文件占用".to_string());
+        }
+        if let Ok(metadata) = read_runtime_metadata(&target) {
+            if metadata.provider == "mojang"
+                && metadata.component == component
+                && metadata.major_version == major_version
+            {
+                if let Ok(mut runtime) = inspect_resolved_executable(
+                    &target.join("bin").join(java_executable_name()),
+                    true,
+                    "managed",
+                ) {
+                    if runtime.major_version == major_version {
+                        runtime.provider = "mojang".to_string();
+                        runtime.component = component.to_string();
+                        progress(JavaProgress {
+                            major_version,
+                            stage: "ready".to_string(),
+                            message: format!(
+                                "已复用完整的 Minecraft Java {} Runtime（{}）",
+                                major_version, runtime.version
+                            ),
+                            downloaded_bytes: 0,
+                            total_bytes: 0,
+                        });
+                        return Ok(runtime);
+                    }
+                }
+            }
+        }
+
+        progress(JavaProgress {
+            major_version,
+            stage: "metadata".to_string(),
+            message: format!("正在查询 Mojang 官方 Java {major_version} Runtime 清单…"),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+        });
+        let index_bytes =
+            fetch_bytes_with_retry(&self.client, MOJANG_RUNTIME_INDEX_URL, None, &cancel)
+                .await
+                .map_err(|error| map_download_error("获取 Mojang Java Runtime 索引失败", error))?;
+        if index_bytes.len() > MAX_RUNTIME_INDEX_BYTES {
+            return Err("Mojang Java Runtime 索引超过安全大小限制".to_string());
+        }
+        let index: MojangRuntimeIndex = serde_json::from_slice(&index_bytes)
+            .map_err(|_| "Mojang Java Runtime 索引格式无效".to_string())?;
+        let selected = index
+            .windows_x64
+            .get(component)
+            .and_then(|entries| {
+                entries.iter().find(|entry| {
+                    entry
+                        .availability
+                        .as_ref()
+                        .and_then(|availability| availability.progress)
+                        .is_none_or(|value| value == 100)
+                        && entry.manifest.is_some()
+                })
+            })
+            .ok_or_else(|| {
+                format!("Mojang 官方清单中没有适用于 Windows x64 的 {component} Runtime")
+            })?;
+        let manifest_download = selected
+            .manifest
+            .as_ref()
+            .ok_or_else(|| "Mojang Runtime 索引缺少组件清单".to_string())?;
+        validate_mojang_url(
+            &manifest_download.url,
+            "piston-meta.mojang.com",
+            "/v1/packages/",
+        )?;
+        if manifest_download.size == 0 || manifest_download.size > MAX_RUNTIME_MANIFEST_BYTES {
+            return Err("Mojang Runtime 组件清单大小超出安全范围".to_string());
+        }
+        let manifest_sha1 = normalize_sha1(&manifest_download.sha1)?;
+        progress(JavaProgress {
+            major_version,
+            stage: "manifest".to_string(),
+            message: format!("正在校验 Mojang Java {major_version} Runtime 组件清单…"),
+            downloaded_bytes: 0,
+            total_bytes: manifest_download.size,
+        });
+        let manifest_bytes = fetch_bytes_with_retry(
+            &self.client,
+            &manifest_download.url,
+            Some(&manifest_sha1),
+            &cancel,
+        )
+        .await
+        .map_err(|error| map_download_error("下载 Mojang Java Runtime 组件清单失败", error))?;
+        if manifest_bytes.len() as u64 != manifest_download.size {
+            return Err(format!(
+                "Mojang Java Runtime 组件清单大小不匹配：期望 {} 字节，实际 {} 字节",
+                manifest_download.size,
+                manifest_bytes.len()
+            ));
+        }
+        let manifest: MojangComponentManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|_| "Mojang Java Runtime 组件清单格式无效".to_string())?;
+
+        let stage_id = NEXT_JAVA_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        let staging = self.managed_root.join(format!(
+            ".java-install-{component}-{}-{}-{stage_id}",
+            std::process::id(),
+            now_millis()
+        ));
+        if staging.exists() {
+            remove_managed_directory(&self.managed_root, &staging)?;
+        }
+        fs::create_dir_all(&staging)
+            .map_err(|error| format!("创建 Java Runtime 临时目录失败：{error}"))?;
+
+        let result = self
+            .download_and_commit_mojang_runtime(
+                major_version,
+                component,
+                &manifest_sha1,
+                matching_release_name(selected),
+                &manifest,
+                &staging,
+                &target,
+                &cancel,
+                &progress,
+            )
+            .await;
+        let _ = remove_managed_directory(&self.managed_root, &staging);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_and_commit_mojang_runtime(
+        &self,
+        major_version: u32,
+        component: &str,
+        manifest_sha1: &str,
+        release_name: String,
+        manifest: &MojangComponentManifest,
+        staging: &Path,
+        target: &Path,
+        cancel: &Arc<AtomicBool>,
+        progress: &JavaProgressCallback,
+    ) -> Result<ManagedJava, String> {
+        let prepared = prepare_mojang_runtime_files(manifest, staging)?;
+        for directory in &prepared.directories {
+            fs::create_dir_all(directory)
+                .map_err(|error| format!("创建 Java Runtime 子目录失败：{error}"))?;
+        }
+
+        progress(JavaProgress {
+            major_version,
+            stage: "downloading".to_string(),
+            message: format!(
+                "正在并发下载 Mojang Java {major_version} Runtime（{} 个文件，{:.1} MB）…",
+                prepared.tasks.len(),
+                prepared.total_bytes as f64 / 1_048_576.0
+            ),
+            downloaded_bytes: 0,
+            total_bytes: prepared.total_bytes,
+        });
+
+        let control = DownloadControl::new(cancel.clone());
+        let client = self.client.clone();
+        let mut downloads = stream::iter(prepared.tasks)
+            .map(move |task| {
+                let client = client.clone();
+                let control = control.clone();
+                async move {
+                    let size = task.size;
+                    let result = download_task(&client, &task, &control).await;
+                    (size, result)
+                }
+            })
+            .buffer_unordered(RUNTIME_DOWNLOAD_CONCURRENCY);
+
+        let mut downloaded = 0_u64;
+        let mut last_report = Instant::now();
+        while let Some((declared_size, outcome)) = downloads.next().await {
+            let bytes = outcome
+                .map_err(|error| map_download_error("下载 Mojang Java Runtime 文件失败", error))?
+                .bytes();
+            downloaded = downloaded.saturating_add(bytes.min(declared_size));
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Java Runtime 下载已取消".to_string());
+            }
+            if last_report.elapsed() >= Duration::from_millis(180)
+                || downloaded == prepared.total_bytes
+            {
+                progress(JavaProgress {
+                    major_version,
+                    stage: "downloading".to_string(),
+                    message: format!(
+                        "正在下载 Mojang Java {major_version} Runtime（{:.1} / {:.1} MB）…",
+                        downloaded as f64 / 1_048_576.0,
+                        prepared.total_bytes as f64 / 1_048_576.0
+                    ),
+                    downloaded_bytes: downloaded,
+                    total_bytes: prepared.total_bytes,
+                });
+                last_report = Instant::now();
+            }
+        }
+        if downloaded != prepared.total_bytes {
+            return Err(format!(
+                "Mojang Java Runtime 下载不完整：期望 {} 字节，实际 {} 字节",
+                prepared.total_bytes, downloaded
+            ));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 下载已取消".to_string());
+        }
+
+        progress(JavaProgress {
+            major_version,
+            stage: "verifying".to_string(),
+            message: format!("正在验证 Mojang Java {major_version} Runtime 可执行文件…"),
+            downloaded_bytes: prepared.total_bytes,
+            total_bytes: prepared.total_bytes,
+        });
+        let staging_executable = staging.join("bin").join(java_executable_name());
+        let canonical_staging = fs::canonicalize(staging)
+            .map_err(|error| format!("校验 Java Runtime 临时目录失败：{error}"))?;
+        let canonical_executable = fs::canonicalize(&staging_executable)
+            .map_err(|error| format!("找不到下载后的 Java 可执行文件：{error}"))?;
+        if !canonical_executable.starts_with(&canonical_staging) {
+            return Err("Java Runtime 可执行文件超出临时安装目录".to_string());
+        }
+        let runtime = inspect_resolved_executable(&staging_executable, true, "managed")?;
+        if runtime.major_version != major_version {
+            return Err(format!(
+                "Mojang Java Runtime 主版本不匹配：需要 {major_version}，实际 {}",
+                runtime.major_version
+            ));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 安装已取消".to_string());
+        }
+
+        let metadata = ManagedRuntimeMetadata {
+            schema_version: MANAGED_RUNTIME_SCHEMA_VERSION,
+            provider: "mojang".to_string(),
+            component: component.to_string(),
+            version: runtime.version.clone(),
+            major_version: runtime.major_version,
+            architecture: runtime.architecture.clone(),
+            manifest_sha1: manifest_sha1.to_string(),
+            installed_at: now_millis() as u64,
+        };
+        write_runtime_metadata(staging, &metadata)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 安装已取消".to_string());
+        }
+        let mut installed =
+            commit_staged_runtime(&self.managed_root, staging, target, major_version)?;
+        installed.provider = "mojang".to_string();
+        installed.component = component.to_string();
+        progress(JavaProgress {
+            major_version,
+            stage: "ready".to_string(),
+            message: format!(
+                "Mojang Java {} Runtime 已安装并通过验证（{}）",
+                installed.major_version, release_name
+            ),
+            downloaded_bytes: prepared.total_bytes,
+            total_bytes: prepared.total_bytes,
+        });
+        Ok(installed)
+    }
+
+    async fn install_adoptium_runtime(
+        &self,
+        major_version: u32,
+        cancel: Arc<AtomicBool>,
         progress: JavaProgressCallback,
     ) -> Result<ManagedJava, String> {
         fs::create_dir_all(&self.managed_root)
@@ -236,6 +784,8 @@ impl JavaManager {
             "managed",
         ) {
             if runtime.major_version == major_version {
+                let mut runtime = runtime;
+                self.enrich_managed_runtime(&mut runtime);
                 return Ok(runtime);
             }
         }
@@ -247,7 +797,7 @@ impl JavaManager {
             downloaded_bytes: 0,
             total_bytes: 0,
         });
-        let package = self.fetch_adoptium_package(major_version).await?;
+        let package = self.fetch_adoptium_package(major_version, &cancel).await?;
         validate_download_link(&package.link)?;
         let checksum = normalize_sha256(&package.checksum)?;
         if package.size == 0 || package.size > MAX_RUNTIME_ARCHIVE_BYTES {
@@ -274,9 +824,10 @@ impl JavaManager {
                 &archive_path,
                 &target,
                 &progress,
+                &cancel,
             )
             .await;
-        let _ = fs::remove_dir_all(&staging);
+        let _ = remove_managed_directory(&self.managed_root, &staging);
         result
     }
 
@@ -290,6 +841,7 @@ impl JavaManager {
         archive_path: &Path,
         target: &Path,
         progress: &JavaProgressCallback,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<ManagedJava, String> {
         self.download_package_with_retries(
             major_version,
@@ -297,8 +849,12 @@ impl JavaManager {
             checksum,
             archive_path,
             progress,
+            cancel,
         )
         .await?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 下载已取消".to_string());
+        }
 
         progress(JavaProgress {
             major_version,
@@ -310,11 +866,19 @@ impl JavaManager {
         let extracted = staging.join("extracted");
         let archive_for_extract = archive_path.to_path_buf();
         let extracted_for_task = extracted.clone();
+        let cancel_for_extract = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            extract_zip_safely(&archive_for_extract, &extracted_for_task)
+            extract_zip_safely_with_cancel(
+                &archive_for_extract,
+                &extracted_for_task,
+                Some(cancel_for_extract.as_ref()),
+            )
         })
         .await
         .map_err(|error| format!("Java Runtime 解压任务失败：{error}"))??;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 安装已取消".to_string());
+        }
 
         let extracted_java = find_java_executable(&extracted)?;
         let runtime_root = extracted_java
@@ -342,29 +906,31 @@ impl JavaManager {
                 extracted_probe.major_version
             ));
         }
-
-        if target.exists() {
-            remove_managed_directory(&self.managed_root, target)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 安装已取消".to_string());
         }
-        fs::rename(&canonical_runtime_root, target)
-            .map_err(|error| format!("提交 Java Runtime 到管理目录失败：{error}"))?;
 
-        let installed_executable = target.join("bin").join(java_executable_name());
-        let installed = match inspect_resolved_executable(&installed_executable, true, "downloaded")
-        {
-            Ok(runtime) if runtime.major_version == major_version => runtime,
-            Ok(runtime) => {
-                let _ = remove_managed_directory(&self.managed_root, target);
-                return Err(format!(
-                    "安装后的 Java Runtime 主版本不匹配：需要 {major_version}，实际 {}",
-                    runtime.major_version
-                ));
-            }
-            Err(error) => {
-                let _ = remove_managed_directory(&self.managed_root, target);
-                return Err(format!("安装后的 Java Runtime 无法运行：{error}"));
-            }
+        let ready = staging.join("ready");
+        fs::rename(&canonical_runtime_root, &ready)
+            .map_err(|error| format!("准备 Adoptium Java Runtime 提交目录失败：{error}"))?;
+        let metadata = ManagedRuntimeMetadata {
+            schema_version: MANAGED_RUNTIME_SCHEMA_VERSION,
+            provider: "adoptium".to_string(),
+            component: String::new(),
+            version: extracted_probe.version.clone(),
+            major_version: extracted_probe.major_version,
+            architecture: extracted_probe.architecture.clone(),
+            manifest_sha1: String::new(),
+            installed_at: now_millis() as u64,
         };
+        write_runtime_metadata(&ready, &metadata)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 安装已取消".to_string());
+        }
+        let mut installed =
+            commit_staged_runtime(&self.managed_root, &ready, target, major_version)?;
+        installed.provider = "adoptium".to_string();
+        installed.component.clear();
 
         progress(JavaProgress {
             major_version,
@@ -379,12 +945,443 @@ impl JavaManager {
         Ok(installed)
     }
 
-    async fn fetch_adoptium_package(&self, major_version: u32) -> Result<AdoptiumPackage, String> {
+    pub fn add_local_runtime(&self, raw_path: &str) -> Result<ManagedJava, String> {
+        let raw = raw_path.trim();
+        if raw.is_empty() {
+            return Err("请选择 Java 可执行文件".to_string());
+        }
+        if raw.len() > 2048 {
+            return Err("Java 路径过长".to_string());
+        }
+        let mut runtime = Self::inspect_executable(Path::new(raw))
+            .map_err(|error| format!("本地 Java 不可用：{error}"))?;
+        if let Ok(managed_root) = fs::canonicalize(&self.managed_root) {
+            if runtime.executable.starts_with(managed_root) {
+                return Err("该 Java Runtime 已由 LUMEN 管理，无需重复添加".to_string());
+            }
+        }
+        let mut records = self.load_local_runtime_records()?;
+        let key = normalized_path_key(&runtime.executable);
+        if !records
+            .iter()
+            .any(|record| normalized_path_key(Path::new(&record.executable)) == key)
+        {
+            records.push(LocalRuntimeRecord {
+                executable: runtime.executable.to_string_lossy().to_string(),
+                added_at: now_millis() as u64,
+            });
+            self.save_local_runtime_records(&records)?;
+        }
+        runtime.managed = false;
+        runtime.source = "local".to_string();
+        runtime.provider = "local".to_string();
+        runtime.component = official_component_for_major(runtime.major_version)
+            .unwrap_or_default()
+            .to_string();
+        Ok(runtime)
+    }
+
+    pub fn remove_runtime(
+        &self,
+        instances: &[ManagedInstance],
+        executable: &Path,
+    ) -> Result<Vec<ManagedJava>, String> {
+        if self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running
+        {
+            return Err("Java Runtime 安装任务正在进行，请等待完成或取消后再删除".to_string());
+        }
+        let runtimes = self.list_runtimes()?;
+        let key = normalized_path_key(executable);
+        let target = runtimes
+            .iter()
+            .find(|runtime| normalized_path_key(&runtime.executable) == key)
+            .cloned()
+            .ok_or_else(|| "未找到要删除的 Java Runtime".to_string())?;
+
+        if !target.managed {
+            if target.source != "local" {
+                return Err("系统检测到的 Java 不属于 LUMEN，不能在此删除".to_string());
+            }
+            let runtime_root = runtime_root_for_executable(&target.executable);
+            let references = instances
+                .iter()
+                .filter(|instance| {
+                    instance_uses_runtime(instance, &runtime_root, &target.executable)
+                })
+                .map(|instance| instance.name.clone())
+                .collect::<Vec<_>>();
+            if !references.is_empty() {
+                return Err(format!(
+                    "该本地 Java 正被实例使用：{}。请先为这些实例切换 Runtime",
+                    references.join("、")
+                ));
+            }
+            self.remove_local_registration(&target.executable)?;
+            return self.list_runtimes();
+        }
+
+        let runtime_dir = self
+            .managed_runtime_directories()?
+            .into_iter()
+            .find(|directory| {
+                path_key_within(
+                    &normalized_path_key(&target.executable),
+                    &normalized_path_key(directory),
+                )
+            })
+            .ok_or_else(|| "Java Runtime 目录不在 LUMEN 管理范围内".to_string())?;
+        let references = instances
+            .iter()
+            .filter(|instance| instance_uses_runtime(instance, &runtime_dir, &target.executable))
+            .map(|instance| instance.name.clone())
+            .collect::<Vec<_>>();
+        if !references.is_empty() {
+            return Err(format!(
+                "该 Java Runtime 正被实例使用：{}。请先为这些实例切换 Runtime",
+                references.join("、")
+            ));
+        }
+        remove_managed_directory(&self.managed_root, &runtime_dir)?;
+        let _ = self.remove_local_registration(&target.executable);
+        self.list_runtimes()
+    }
+
+    pub fn current_install_job(&self) -> Option<JavaInstallJob> {
+        self.operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .job
+            .clone()
+    }
+
+    pub fn start_install(
+        &self,
+        app: Option<AppHandle>,
+        major_version: u32,
+    ) -> Result<JavaInstallJob, String> {
+        if !(8..=99).contains(&major_version) {
+            return Err("Java 主版本不受支持，请选择 8 到 99 之间的版本".to_string());
+        }
+        let job_id = format!(
+            "java-{}-{}-{}",
+            major_version,
+            now_millis(),
+            NEXT_JAVA_JOB_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let component = official_component_for_major(major_version).map(str::to_string);
+        let initial = JavaInstallJob {
+            job_id: job_id.clone(),
+            major_version,
+            component: component.clone(),
+            stage: "resolving".to_string(),
+            message: format!("正在准备 Java {major_version} Runtime…"),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percent: 0.0,
+            error: None,
+            updated_at: now_millis() as u64,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut operation = self
+                .operation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if operation.running {
+                return Err("已有 Java Runtime 安装任务正在进行，请等待完成或先取消".to_string());
+            }
+            operation.running = true;
+            operation.cancel = Some(cancel.clone());
+            operation.job = Some(initial.clone());
+        }
+
+        let manager = self.clone();
+        let app_for_task = app.clone();
+        let job_for_task = initial.clone();
+        tauri::async_runtime::spawn(async move {
+            let progress_manager = manager.clone();
+            let progress_app = app_for_task.clone();
+            let progress_job = job_for_task.clone();
+            let progress: JavaProgressCallback = Arc::new(move |progress| {
+                let mut operation = progress_manager
+                    .operation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(job) = operation.job.as_mut() else {
+                    return;
+                };
+                if job.job_id != progress_job.job_id {
+                    return;
+                }
+                if job.stage == "cancelling" {
+                    return;
+                }
+                job.stage = progress.stage;
+                job.message = progress.message;
+                job.downloaded_bytes = progress.downloaded_bytes;
+                job.total_bytes = progress.total_bytes;
+                job.percent = if progress.total_bytes > 0 {
+                    (progress.downloaded_bytes as f64 / progress.total_bytes as f64 * 100.0)
+                        .clamp(0.0, 100.0)
+                } else {
+                    job.percent
+                };
+                job.updated_at = now_millis() as u64;
+                let snapshot = job.clone();
+                drop(operation);
+                if let Some(app) = progress_app.as_ref() {
+                    let _ = app.emit(JAVA_INSTALL_PROGRESS_EVENT, snapshot);
+                }
+            });
+
+            let _operation = manager.operation_lock.lock().await;
+            let result = manager
+                .install_managed_runtime(major_version, component, cancel.clone(), progress)
+                .await;
+            drop(_operation);
+            let cancelled = cancel.load(Ordering::SeqCst);
+            let mut operation = manager
+                .operation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            operation.running = false;
+            operation.cancel = None;
+            if let Some(job) = operation.job.as_mut() {
+                if job.job_id == job_for_task.job_id {
+                    match result {
+                        Ok(runtime) => {
+                            job.stage = "completed".to_string();
+                            job.message =
+                                format!("Java {} Runtime 已安装并通过验证", runtime.major_version);
+                            job.error = None;
+                            job.downloaded_bytes = job.total_bytes;
+                            job.percent = 100.0;
+                        }
+                        Err(_error) if cancelled => {
+                            job.stage = "cancelled".to_string();
+                            job.message = "Java Runtime 安装已取消，临时文件已清理".to_string();
+                            job.error = None;
+                        }
+                        Err(error) => {
+                            job.stage = "failed".to_string();
+                            job.message = "Java Runtime 安装失败".to_string();
+                            job.error = Some(error);
+                        }
+                    }
+                    job.updated_at = now_millis() as u64;
+                }
+            }
+            let snapshot = operation.job.clone();
+            drop(operation);
+            if let (Some(app), Some(snapshot)) = (app_for_task.as_ref(), snapshot) {
+                let _ = app.emit(JAVA_INSTALL_PROGRESS_EVENT, snapshot);
+            }
+        });
+        Ok(initial)
+    }
+
+    pub fn cancel_install(
+        &self,
+        app: Option<&AppHandle>,
+        job_id: &str,
+    ) -> Result<JavaInstallJob, String> {
+        let snapshot = {
+            let mut operation = self
+                .operation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if operation
+                .job
+                .as_ref()
+                .is_none_or(|job| job.job_id != job_id)
+            {
+                return Err("Java Runtime 安装任务不存在或已经结束".to_string());
+            }
+            if !operation.running {
+                return Err("Java Runtime 安装任务已经结束".to_string());
+            }
+            if operation
+                .job
+                .as_ref()
+                .is_some_and(|job| job.stage == "cancelling")
+            {
+                return Err("Java Runtime 安装任务正在取消".to_string());
+            }
+            if let Some(cancel) = operation.cancel.as_ref() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            let job = operation
+                .job
+                .as_mut()
+                .ok_or_else(|| "当前没有正在进行的 Java Runtime 安装任务".to_string())?;
+            job.stage = "cancelling".to_string();
+            job.message = "正在取消 Java Runtime 安装并清理临时文件…".to_string();
+            job.updated_at = now_millis() as u64;
+            job.clone()
+        };
+        if let Some(app) = app {
+            let _ = app.emit(JAVA_INSTALL_PROGRESS_EVENT, snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn managed_runtime_directories(&self) -> Result<Vec<PathBuf>, String> {
+        if !self.managed_root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut directories = Vec::new();
+        for entry in fs::read_dir(&self.managed_root)
+            .map_err(|error| format!("读取 Java 管理目录失败：{error}"))?
+        {
+            let entry = entry.map_err(|error| format!("读取 Java Runtime 条目失败：{error}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("读取 Java Runtime 文件类型失败：{error}"))?;
+            if !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                directories.push(entry.path());
+            }
+        }
+        directories.sort();
+        Ok(directories)
+    }
+
+    fn cleanup_stale_staging(&self) {
+        let Ok(entries) = fs::read_dir(&self.managed_root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".java-install-")
+                && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+            {
+                let _ = remove_managed_directory(&self.managed_root, &entry.path());
+                continue;
+            }
+            if let Some(remainder) = name.strip_prefix(".java-replace-") {
+                if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let Some((target_name, _)) = remainder.rsplit_once("--") else {
+                    continue;
+                };
+                let valid_target = target_name.ends_with("-win-x64")
+                    && (target_name.starts_with("mojang-") || target_name.starts_with("temurin-"))
+                    && !target_name.contains(['/', '\\']);
+                if !valid_target {
+                    continue;
+                }
+                let target = self.managed_root.join(target_name);
+                if target.exists() {
+                    let _ = remove_managed_directory(&self.managed_root, &entry.path());
+                } else {
+                    let _ = fs::rename(entry.path(), target);
+                }
+            }
+        }
+    }
+
+    fn enrich_managed_runtime(&self, runtime: &mut ManagedJava) {
+        let root = runtime.executable.parent().and_then(Path::parent);
+        let folder_name = root
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let metadata = root.and_then(|directory| read_runtime_metadata(directory).ok());
+        runtime.provider = metadata
+            .as_ref()
+            .map(|metadata| metadata.provider.clone())
+            .filter(|provider| !provider.is_empty())
+            .unwrap_or_else(|| {
+                if folder_name.starts_with("mojang-") {
+                    "mojang".to_string()
+                } else if folder_name.starts_with("temurin-") {
+                    "adoptium".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            });
+        runtime.component = metadata
+            .map(|metadata| metadata.component)
+            .filter(|component| !component.is_empty())
+            .unwrap_or_else(|| {
+                official_component_for_major(runtime.major_version)
+                    .unwrap_or_default()
+                    .to_string()
+            });
+    }
+
+    fn local_registry_path(&self) -> PathBuf {
+        self.managed_root.join(LOCAL_RUNTIME_REGISTRY_FILE)
+    }
+
+    fn load_local_runtime_records(&self) -> Result<Vec<LocalRuntimeRecord>, String> {
+        let path = self.local_registry_path();
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let bytes = fs::read(&path).map_err(|error| format!("读取本地 Java 记录失败：{error}"))?;
+        let registry: LocalRuntimeRegistry =
+            serde_json::from_slice(&bytes).map_err(|_| "本地 Java 记录文件损坏".to_string())?;
+        if registry.schema_version != LOCAL_RUNTIME_SCHEMA_VERSION {
+            return Err("本地 Java 记录版本不受支持".to_string());
+        }
+        if registry.runtimes.len() > 256 {
+            return Err("本地 Java 记录数量异常".to_string());
+        }
+        for record in &registry.runtimes {
+            if record.executable.is_empty()
+                || record.executable.len() > 2048
+                || record.executable.chars().any(char::is_control)
+                || record.added_at == 0
+            {
+                return Err("本地 Java 记录包含无效字段".to_string());
+            }
+        }
+        Ok(registry.runtimes)
+    }
+
+    fn save_local_runtime_records(&self, records: &[LocalRuntimeRecord]) -> Result<(), String> {
+        fs::create_dir_all(&self.managed_root)
+            .map_err(|error| format!("创建 Java 管理目录失败：{error}"))?;
+        let registry = LocalRuntimeRegistry {
+            schema_version: LOCAL_RUNTIME_SCHEMA_VERSION,
+            runtimes: records.to_vec(),
+        };
+        write_atomic_json(&self.local_registry_path(), &registry)
+    }
+
+    fn remove_local_registration(&self, executable: &Path) -> Result<(), String> {
+        let key = normalized_path_key(executable);
+        let mut records = self.load_local_runtime_records()?;
+        let before = records.len();
+        records.retain(|record| normalized_path_key(Path::new(&record.executable)) != key);
+        if records.len() != before {
+            self.save_local_runtime_records(&records)?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_adoptium_package(
+        &self,
+        major_version: u32,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<AdoptiumPackage, String> {
         let url = format!(
             "https://api.adoptium.net/v3/assets/latest/{major_version}/hotspot?architecture=x64&image_type=jre&os=windows&vendor=eclipse"
         );
         let mut last_error = String::new();
         for attempt in 0..DOWNLOAD_ATTEMPTS {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Java Runtime 下载已取消".to_string());
+            }
             let response = match self.client.get(&url).send().await {
                 Ok(response) => response,
                 Err(_) => {
@@ -439,18 +1436,33 @@ impl JavaManager {
         checksum: &str,
         destination: &Path,
         progress: &JavaProgressCallback,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         let mut last_error = String::new();
         for attempt in 0..DOWNLOAD_ATTEMPTS {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = tokio::fs::remove_file(destination).await;
+                return Err("Java Runtime 下载已取消".to_string());
+            }
             let _ = tokio::fs::remove_file(destination).await;
             match self
-                .download_package_once(major_version, package, checksum, destination, progress)
+                .download_package_once(
+                    major_version,
+                    package,
+                    checksum,
+                    destination,
+                    progress,
+                    cancel,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    last_error = error;
                     let _ = tokio::fs::remove_file(destination).await;
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("Java Runtime 下载已取消".to_string());
+                    }
+                    last_error = error;
                     if attempt + 1 < DOWNLOAD_ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
                     }
@@ -469,7 +1481,11 @@ impl JavaManager {
         checksum: &str,
         destination: &Path,
         progress: &JavaProgressCallback,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java Runtime 下载已取消".to_string());
+        }
         let response = self
             .client
             .get(&package.link)
@@ -501,6 +1517,10 @@ impl JavaManager {
         });
 
         while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::SeqCst) {
+                drop(file);
+                return Err("Java Runtime 下载已取消".to_string());
+            }
             let chunk = chunk.map_err(|_| "Java Runtime 下载连接中断".to_string())?;
             downloaded = downloaded
                 .checked_add(chunk.len() as u64)
@@ -587,6 +1607,458 @@ struct AdoptiumPackage {
 }
 
 #[derive(Debug)]
+struct PreparedMojangRuntime {
+    directories: Vec<PathBuf>,
+    tasks: Vec<FileTask>,
+    total_bytes: u64,
+}
+
+fn official_component_for_major(major_version: u32) -> Option<&'static str> {
+    match major_version {
+        8 => Some("jre-legacy"),
+        16 => Some("java-runtime-alpha"),
+        17 => Some("java-runtime-gamma"),
+        21 => Some("java-runtime-delta"),
+        25 => Some("java-runtime-epsilon"),
+        _ => None,
+    }
+}
+
+fn validate_runtime_component(component: &str) -> Result<(), String> {
+    let valid = !component.is_empty()
+        && component.len() <= 128
+        && !component.starts_with('.')
+        && !component.ends_with('.')
+        && component
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err("Mojang Java Runtime 组件名称无效".to_string())
+    }
+}
+
+fn matching_release_name(entry: &MojangRuntimeIndexEntry) -> String {
+    entry
+        .version
+        .as_ref()
+        .and_then(|version| version.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))
+        .unwrap_or("官方 Java Runtime")
+        .to_string()
+}
+
+fn map_download_error(context: &str, error: DownloadError) -> String {
+    match error {
+        DownloadError::Cancelled => "Java Runtime 下载已取消".to_string(),
+        DownloadError::Stopped => "Java Runtime 下载已停止".to_string(),
+        DownloadError::TimedOut(message) => format!("{context} 超时：{message}"),
+        DownloadError::Failed(message) => format!("{context}：{message}"),
+    }
+}
+
+fn validate_mojang_url(
+    url: &str,
+    expected_host: &str,
+    expected_prefix: &str,
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed != url
+        || trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err("Mojang Java Runtime 下载地址格式无效".to_string());
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| "Mojang Java Runtime 下载地址无效".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed
+            .host_str()
+            .is_none_or(|host| !host.eq_ignore_ascii_case(expected_host))
+        || parsed.port().is_some_and(|port| port != 443)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.path().starts_with(expected_prefix)
+    {
+        return Err("Java Runtime 下载地址不属于受信任的 Mojang 官方域名".to_string());
+    }
+    Ok(())
+}
+
+fn prepare_mojang_runtime_files(
+    manifest: &MojangComponentManifest,
+    staging: &Path,
+) -> Result<PreparedMojangRuntime, String> {
+    if manifest.files.is_empty() || manifest.files.len() > MAX_ARCHIVE_ENTRIES {
+        return Err("Mojang Java Runtime 清单文件数量异常".to_string());
+    }
+
+    let mut entries = HashMap::<String, String>::new();
+    let mut prepared = PreparedMojangRuntime {
+        directories: Vec::new(),
+        tasks: Vec::new(),
+        total_bytes: 0,
+    };
+
+    for (raw_path, entry) in &manifest.files {
+        let relative = safe_runtime_relative_path(raw_path)?;
+        if relative.components().count() > 32 {
+            return Err("Mojang Java Runtime 清单路径层级过深".to_string());
+        }
+        let key = runtime_relative_key(&relative)?;
+        if entries.insert(key.clone(), entry.kind.clone()).is_some() {
+            return Err(format!(
+                "Mojang Java Runtime 清单包含仅大小写不同的重复路径：{raw_path}"
+            ));
+        }
+        match entry.kind.as_str() {
+            "directory" => {
+                prepared.directories.push(staging.join(relative));
+            }
+            "file" => {
+                let raw = entry
+                    .downloads
+                    .as_ref()
+                    .and_then(|downloads| downloads.raw.as_ref())
+                    .ok_or_else(|| {
+                        format!("Mojang Java Runtime 清单文件缺少原始下载信息：{raw_path}")
+                    })?;
+                validate_mojang_url(&raw.url, "piston-data.mojang.com", "/v1/objects/")?;
+                let sha1 = normalize_sha1(&raw.sha1)?;
+                if raw.size > MAX_RUNTIME_ARCHIVE_BYTES {
+                    return Err("Mojang Java Runtime 单个文件大小超出安全限制".to_string());
+                }
+                prepared.total_bytes = prepared
+                    .total_bytes
+                    .checked_add(raw.size)
+                    .filter(|total| *total <= MAX_RUNTIME_ARCHIVE_BYTES)
+                    .ok_or_else(|| "Mojang Java Runtime 总下载大小超出安全限制".to_string())?;
+                if key == "bin/java.exe" && !entry.executable {
+                    return Err("Mojang Java Runtime 清单将 java.exe 标记为不可执行".to_string());
+                }
+                prepared.tasks.push(FileTask {
+                    kind: FileKind::Library,
+                    label: format!("Java Runtime 文件 {raw_path}"),
+                    url: raw.url.clone(),
+                    sha1,
+                    size: raw.size,
+                    destination: staging.join(relative),
+                });
+            }
+            other => {
+                return Err(format!(
+                    "Mojang Java Runtime 清单包含不支持的文件类型：{other}"
+                ));
+            }
+        }
+    }
+
+    for key in entries.keys() {
+        let mut ancestor = key.as_str();
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if entries
+                .get(parent)
+                .is_some_and(|kind| kind.as_str() != "directory")
+            {
+                return Err(format!(
+                    "Mojang Java Runtime 清单存在文件与目录冲突：{parent}"
+                ));
+            }
+            ancestor = parent;
+        }
+    }
+    if entries
+        .get("bin/java.exe")
+        .is_none_or(|kind| kind.as_str() != "file")
+    {
+        return Err("Mojang Java Runtime 清单缺少 Windows java.exe".to_string());
+    }
+    Ok(prepared)
+}
+
+fn runtime_relative_key(relative: &Path) -> Result<String, String> {
+    let mut components = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err("Mojang Java Runtime 清单路径无效".to_string());
+        };
+        let part = part
+            .to_str()
+            .ok_or_else(|| "Mojang Java Runtime 清单路径包含无效编码".to_string())?;
+        components.push(part.to_lowercase());
+    }
+    if components.is_empty() {
+        return Err("Mojang Java Runtime 清单包含空路径".to_string());
+    }
+    Ok(components.join("/"))
+}
+
+fn safe_runtime_relative_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim() != raw {
+        return Err("Mojang Java Runtime 清单路径包含首尾空白".to_string());
+    }
+    let relative = safe_relative_path(raw)?;
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err("Mojang Java Runtime 清单路径无效".to_string());
+        };
+        let name = part
+            .to_str()
+            .ok_or_else(|| "Mojang Java Runtime 清单路径编码无效".to_string())?;
+        if name.ends_with('.') || name.ends_with(' ') {
+            return Err("Mojang Java Runtime 清单路径包含 Windows 非法结尾".to_string());
+        }
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|suffix| {
+                    suffix.len() == 1 && matches!(suffix.as_bytes().first(), Some(b'1'..=b'9'))
+                });
+        if reserved {
+            return Err("Mojang Java Runtime 清单路径使用 Windows 保留设备名".to_string());
+        }
+    }
+    Ok(relative)
+}
+
+fn runtime_metadata_path(runtime_root: &Path) -> PathBuf {
+    runtime_root.join(RUNTIME_METADATA_FILE)
+}
+
+fn read_runtime_metadata(runtime_root: &Path) -> Result<ManagedRuntimeMetadata, String> {
+    let path = runtime_metadata_path(runtime_root);
+    let metadata =
+        fs::metadata(&path).map_err(|error| format!("读取 Java Runtime 元数据失败：{error}"))?;
+    if metadata.len() == 0 || metadata.len() > 64 * 1024 {
+        return Err("Java Runtime 元数据大小异常".to_string());
+    }
+    let bytes =
+        fs::read(&path).map_err(|error| format!("读取 Java Runtime 元数据失败：{error}"))?;
+    let value: ManagedRuntimeMetadata =
+        serde_json::from_slice(&bytes).map_err(|_| "Java Runtime 元数据格式损坏".to_string())?;
+    if value.schema_version != MANAGED_RUNTIME_SCHEMA_VERSION {
+        return Err("Java Runtime 元数据版本不受支持".to_string());
+    }
+    if !matches!(value.provider.as_str(), "mojang" | "adoptium")
+        || !(8..=99).contains(&value.major_version)
+        || value.version.is_empty()
+        || value.version.len() > 128
+        || value.version.chars().any(char::is_control)
+        || value.architecture != "x64"
+        || value.installed_at == 0
+    {
+        return Err("Java Runtime 元数据字段无效".to_string());
+    }
+    if value.provider == "mojang" {
+        validate_runtime_component(&value.component)?;
+        normalize_sha1(&value.manifest_sha1)?;
+    }
+    Ok(value)
+}
+
+fn write_runtime_metadata(
+    runtime_root: &Path,
+    metadata: &ManagedRuntimeMetadata,
+) -> Result<(), String> {
+    write_atomic_json(&runtime_metadata_path(runtime_root), metadata)
+}
+
+fn unavailable_managed_runtime(
+    directory: &Path,
+    metadata: Option<&ManagedRuntimeMetadata>,
+    error: String,
+) -> ManagedJava {
+    let folder_name = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let provider = metadata
+        .map(|value| value.provider.clone())
+        .or_else(|| {
+            folder_name
+                .starts_with("mojang-")
+                .then(|| "mojang".to_string())
+        })
+        .or_else(|| {
+            folder_name
+                .starts_with("temurin-")
+                .then(|| "adoptium".to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let major_version = metadata
+        .map(|value| value.major_version)
+        .unwrap_or_default();
+    ManagedJava {
+        executable: directory.join("bin").join(java_executable_name()),
+        version: metadata
+            .map(|value| value.version.clone())
+            .unwrap_or_else(|| "不可用".to_string()),
+        major_version,
+        architecture: metadata
+            .map(|value| value.architecture.clone())
+            .unwrap_or_else(|| "x64".to_string()),
+        vendor: "LUMEN".to_string(),
+        managed: true,
+        source: "managed".to_string(),
+        component: metadata
+            .map(|value| value.component.clone())
+            .filter(|component| !component.is_empty())
+            .unwrap_or_else(|| {
+                official_component_for_major(major_version)
+                    .unwrap_or_default()
+                    .to_string()
+            }),
+        provider,
+        available: false,
+        error: Some(error),
+    }
+}
+
+fn unavailable_local_runtime(executable: &Path, error: String) -> ManagedJava {
+    ManagedJava {
+        executable: executable.to_path_buf(),
+        version: "不可用".to_string(),
+        major_version: 0,
+        architecture: "x64".to_string(),
+        vendor: "本地 Java".to_string(),
+        managed: false,
+        source: "local".to_string(),
+        provider: "local".to_string(),
+        component: String::new(),
+        available: false,
+        error: Some(error),
+    }
+}
+
+fn commit_staged_runtime(
+    managed_root: &Path,
+    staging: &Path,
+    target: &Path,
+    major_version: u32,
+) -> Result<ManagedJava, String> {
+    let canonical_root = fs::canonicalize(managed_root)
+        .map_err(|error| format!("校验 Java 管理目录失败：{error}"))?;
+    let canonical_staging = fs::canonicalize(staging)
+        .map_err(|error| format!("校验 Java 临时安装目录失败：{error}"))?;
+    if !canonical_staging.starts_with(&canonical_root) {
+        return Err("Java Runtime 临时目录超出 LUMEN 管理范围".to_string());
+    }
+    let target_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "Java Runtime 目标目录名称无效".to_string())?;
+    if target.parent() != Some(managed_root)
+        || !target_name.ends_with("-win-x64")
+        || !(target_name.starts_with("mojang-") || target_name.starts_with("temurin-"))
+        || target_name.contains(['/', '\\'])
+    {
+        return Err("Java Runtime 目标目录超出 LUMEN 管理范围".to_string());
+    }
+    if target.exists() && !target.is_dir() {
+        return Err("Java Runtime 目标路径被非目录文件占用".to_string());
+    }
+
+    let backup = managed_root.join(format!(
+        ".java-replace-{target_name}--{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    if backup.exists() {
+        remove_managed_directory(managed_root, &backup)?;
+    }
+    let had_target = target.exists();
+    if had_target {
+        fs::rename(target, &backup)
+            .map_err(|error| format!("备份旧 Java Runtime 失败：{error}"))?;
+    }
+    if let Err(error) = fs::rename(staging, target) {
+        if had_target {
+            let _ = fs::rename(&backup, target);
+        }
+        return Err(format!("提交新 Java Runtime 失败：{error}"));
+    }
+
+    let executable = target.join("bin").join(java_executable_name());
+    let installed = match inspect_resolved_executable(&executable, true, "managed") {
+        Ok(runtime) if runtime.major_version == major_version => Ok(runtime),
+        Ok(runtime) => Err(format!(
+            "提交后的 Java Runtime 主版本不匹配：需要 {major_version}，实际 {}",
+            runtime.major_version
+        )),
+        Err(error) => Err(format!("提交后的 Java Runtime 无法运行：{error}")),
+    };
+    match installed {
+        Ok(runtime) => {
+            if had_target {
+                let _ = remove_managed_directory(managed_root, &backup);
+            }
+            Ok(runtime)
+        }
+        Err(error) => {
+            let _ = remove_managed_directory(managed_root, target);
+            if had_target {
+                let _ = fs::rename(&backup, target);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn instance_uses_runtime(
+    instance: &ManagedInstance,
+    runtime_root: &Path,
+    executable: &Path,
+) -> bool {
+    let configured = instance.java_path.trim();
+    if configured.is_empty() {
+        return false;
+    }
+    let configured_key = normalized_path_key(Path::new(configured));
+    let executable_key = normalized_path_key(executable);
+    let root_key = normalized_path_key(runtime_root);
+    configured_key == executable_key || path_key_within(&configured_key, &root_key)
+}
+
+fn path_key_within(path_key: &str, root_key: &str) -> bool {
+    path_key == root_key
+        || path_key
+            .strip_prefix(root_key)
+            .is_some_and(|suffix| suffix.starts_with('\\') || suffix.starts_with('/'))
+}
+
+fn runtime_root_for_executable(executable: &Path) -> PathBuf {
+    let Some(bin_directory) = executable.parent() else {
+        return executable.to_path_buf();
+    };
+    if bin_directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        bin_directory
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| bin_directory.to_path_buf())
+    } else {
+        bin_directory.to_path_buf()
+    }
+}
+
+#[derive(Debug)]
 struct ProbeOutput {
     success: bool,
     stdout: String,
@@ -612,6 +2084,12 @@ fn inspect_resolved_executable(
         return Err("Java 版本检测命令返回失败状态".to_string());
     }
     let info = parse_java_probe_output(&combined)?;
+    let provider = match source {
+        "system" => "system",
+        "local" => "local",
+        "custom" => "custom",
+        _ => "unknown",
+    };
     Ok(ManagedJava {
         executable: executable.to_path_buf(),
         version: info.version,
@@ -620,6 +2098,10 @@ fn inspect_resolved_executable(
         vendor: info.vendor,
         managed,
         source: source.to_string(),
+        provider: provider.to_string(),
+        component: String::new(),
+        available: true,
+        error: None,
     })
 }
 
@@ -893,35 +2375,6 @@ fn java_executable_name() -> &'static str {
     }
 }
 
-fn default_managed_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(app_data) = std::env::var_os("APPDATA") {
-        roots.push(
-            PathBuf::from(app_data)
-                .join("com.lumen.launcher")
-                .join("shared")
-                .join("java"),
-        );
-    }
-    roots
-}
-
-fn managed_executables_for_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        for executable in collect_java_executables(root, 4) {
-            if seen.insert(normalized_path_key(&executable)) {
-                candidates.push(executable);
-            }
-        }
-    }
-    candidates
-}
-
 fn system_java_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1032,11 +2485,25 @@ fn collect_java_executables(root: &Path, max_depth: usize) -> Vec<PathBuf> {
 }
 
 fn normalized_path_key(path: &Path) -> String {
-    let value = path.to_string_lossy();
-    if cfg!(windows) {
-        value.to_ascii_lowercase()
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        path.parent()
+            .filter(|parent| parent.exists())
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .and_then(|parent| path.file_name().map(|name| parent.join(name)))
+            .unwrap_or_else(|| path.to_path_buf())
+    });
+    let raw = resolved.to_string_lossy();
+    let without_verbatim = if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        rest.to_string()
     } else {
-        value.into_owned()
+        raw.into_owned()
+    };
+    if cfg!(windows) {
+        without_verbatim.to_ascii_lowercase()
+    } else {
+        without_verbatim
     }
 }
 
@@ -1068,7 +2535,32 @@ fn normalize_sha256(raw: &str) -> Result<String, String> {
     Ok(value)
 }
 
+#[cfg(test)]
 fn extract_zip_safely(archive_path: &Path, target_dir: &Path) -> Result<(), String> {
+    extract_zip_safely_controlled(archive_path, target_dir, || false)
+}
+
+fn extract_zip_safely_with_cancel(
+    archive_path: &Path,
+    target_dir: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    extract_zip_safely_controlled(archive_path, target_dir, || {
+        cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+fn extract_zip_safely_controlled<F>(
+    archive_path: &Path,
+    target_dir: &Path,
+    mut is_cancelled: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> bool,
+{
+    if is_cancelled() {
+        return Err("Java Runtime 解压已取消".to_string());
+    }
     fs::create_dir_all(target_dir)
         .map_err(|error| format!("创建 Java Runtime 解压目录失败：{error}"))?;
     let file = File::open(archive_path)
@@ -1081,6 +2573,9 @@ fn extract_zip_safely(archive_path: &Path, target_dir: &Path) -> Result<(), Stri
     let mut total_extracted = 0_u64;
 
     for index in 0..archive.len() {
+        if is_cancelled() {
+            return Err("Java Runtime 解压已取消".to_string());
+        }
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("读取 Java Runtime 压缩条目失败：{error}"))?;
@@ -1114,6 +2609,11 @@ fn extract_zip_safely(archive_path: &Path, target_dir: &Path) -> Result<(), Stri
         let mut written = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         loop {
+            if is_cancelled() {
+                drop(output);
+                let _ = fs::remove_file(&destination);
+                return Err("Java Runtime 解压已取消".to_string());
+            }
             let read = entry
                 .read(&mut buffer)
                 .map_err(|error| format!("读取 Java Runtime 压缩条目失败：{error}"))?;
@@ -1390,6 +2890,35 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_zip_extraction_stops_mid_entry_and_cleans_install_staging() {
+        let root = TempDir::new("zip-cancel");
+        let archive_path = root.path.join("runtime.zip");
+        let file = File::create(&archive_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("jdk-21-jre/bin/java.exe", options)
+            .unwrap();
+        writer.write_all(&vec![b'a'; 1024 * 1024]).unwrap();
+        writer.finish().unwrap();
+
+        let staging = root.path.join(".java-install-test");
+        let extracted = staging.join("extracted");
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks_for_extract = checks.clone();
+        let error = extract_zip_safely_controlled(&archive_path, &extracted, move || {
+            checks_for_extract.fetch_add(1, Ordering::SeqCst) + 1 >= 4
+        })
+        .expect_err("Java extraction should stop after the first copied chunk");
+        assert!(error.contains("解压已取消"));
+        assert!(checks.load(Ordering::SeqCst) >= 4);
+        assert!(!extracted.join("jdk-21-jre/bin/java.exe").exists());
+
+        remove_managed_directory(&root.path, &staging).unwrap();
+        assert!(!staging.exists());
+    }
+
+    #[test]
     fn validates_download_urls_and_sha256() {
         assert!(validate_download_link(
             "https://github.com/adoptium/temurin21-binaries/releases/download/file.zip"
@@ -1416,5 +2945,294 @@ mod tests {
             manager.managed_root(),
             root.path.join("shared").join("java")
         );
+    }
+
+    fn runtime_file(size: u64, url: &str) -> Value {
+        json!({
+            "type": "file",
+            "executable": true,
+            "downloads": {
+                "raw": {
+                    "sha1": "a".repeat(40),
+                    "size": size,
+                    "url": url
+                }
+            }
+        })
+    }
+
+    fn valid_runtime_manifest() -> Value {
+        json!({
+            "files": {
+                "bin": { "type": "directory" },
+                "bin/java.exe": runtime_file(
+                    12,
+                    "https://piston-data.mojang.com/v1/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/java.exe"
+                ),
+                "release": {
+                    "type": "file",
+                    "executable": false,
+                    "downloads": {
+                        "raw": {
+                            "sha1": "b".repeat(40),
+                            "size": 5,
+                            "url": "https://piston-data.mojang.com/v1/objects/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/release"
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn test_instance(name: &str, java_path: &str, root: &Path) -> ManagedInstance {
+        ManagedInstance {
+            id: "test-instance".to_string(),
+            name: name.to_string(),
+            minecraft_version: "1.21.1".to_string(),
+            memory_mb: 4096,
+            java_path: java_path.to_string(),
+            mod_loader: "vanilla".to_string(),
+            mod_loader_version: String::new(),
+            game_directory: root.join("game").to_string_lossy().to_string(),
+            instance_directory: root.to_string_lossy().to_string(),
+            config_path: root.join("instance.json").to_string_lossy().to_string(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn maps_official_components_and_validates_mojang_urls() {
+        assert_eq!(official_component_for_major(8), Some("jre-legacy"));
+        assert_eq!(official_component_for_major(17), Some("java-runtime-gamma"));
+        assert_eq!(official_component_for_major(21), Some("java-runtime-delta"));
+        assert_eq!(
+            official_component_for_major(25),
+            Some("java-runtime-epsilon")
+        );
+        assert_eq!(official_component_for_major(19), None);
+
+        validate_mojang_url(
+            "https://piston-meta.mojang.com/v1/packages/abc/manifest.json",
+            "piston-meta.mojang.com",
+            "/v1/packages/",
+        )
+        .unwrap();
+        for invalid in [
+            "http://piston-meta.mojang.com/v1/packages/abc/manifest.json",
+            "https://piston-meta.mojang.com.evil.test/v1/packages/abc/manifest.json",
+            "https://user:pw@piston-meta.mojang.com/v1/packages/abc/manifest.json",
+            "https://piston-meta.mojang.com:444/v1/packages/abc/manifest.json",
+            "https://piston-meta.mojang.com/v1/packages/abc/manifest.json?redirect=1",
+            "https://piston-meta.mojang.com/v1/other/abc/manifest.json",
+        ] {
+            assert!(
+                validate_mojang_url(invalid, "piston-meta.mojang.com", "/v1/packages/").is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn prepares_official_runtime_manifest_and_rejects_unsafe_entries() {
+        let root = TempDir::new("runtime-manifest");
+        let staging = root.path.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let manifest: MojangComponentManifest =
+            serde_json::from_value(valid_runtime_manifest()).unwrap();
+        let prepared = prepare_mojang_runtime_files(&manifest, &staging).unwrap();
+        assert_eq!(prepared.directories, vec![staging.join("bin")]);
+        assert_eq!(prepared.tasks.len(), 2);
+        assert_eq!(prepared.total_bytes, 17);
+        assert!(prepared.tasks.iter().any(|task| {
+            task.destination == staging.join("bin").join(java_executable_name()) && task.size == 12
+        }));
+
+        let mut duplicate = valid_runtime_manifest();
+        duplicate["files"]["bin/Java.exe"] = duplicate["files"]["bin/java.exe"].clone();
+        let duplicate: MojangComponentManifest = serde_json::from_value(duplicate).unwrap();
+        assert!(prepare_mojang_runtime_files(&duplicate, &staging)
+            .unwrap_err()
+            .contains("重复路径"));
+
+        for invalid_path in ["../escape.exe", "CON", "bin/name.", "bin/name "] {
+            let mut manifest = valid_runtime_manifest();
+            manifest["files"][invalid_path] = runtime_file(
+                1,
+                "https://piston-data.mojang.com/v1/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x",
+            );
+            let manifest: MojangComponentManifest = serde_json::from_value(manifest).unwrap();
+            assert!(
+                prepare_mojang_runtime_files(&manifest, &staging).is_err(),
+                "{invalid_path} should be rejected"
+            );
+        }
+
+        let mut unknown_type = valid_runtime_manifest();
+        unknown_type["files"]["link"] = json!({ "type": "symlink" });
+        let unknown_type: MojangComponentManifest = serde_json::from_value(unknown_type).unwrap();
+        assert!(prepare_mojang_runtime_files(&unknown_type, &staging).is_err());
+
+        let mut missing_raw = valid_runtime_manifest();
+        missing_raw["files"]["release"]["downloads"] = json!({});
+        let missing_raw: MojangComponentManifest = serde_json::from_value(missing_raw).unwrap();
+        assert!(prepare_mojang_runtime_files(&missing_raw, &staging).is_err());
+
+        let mut foreign_url = valid_runtime_manifest();
+        foreign_url["files"]["release"]["downloads"]["raw"]["url"] =
+            json!("https://example.test/v1/objects/x/release");
+        let foreign_url: MojangComponentManifest = serde_json::from_value(foreign_url).unwrap();
+        assert!(prepare_mojang_runtime_files(&foreign_url, &staging).is_err());
+
+        let mut conflict = valid_runtime_manifest();
+        conflict["files"]["bin/java.exe/child"] = runtime_file(
+            1,
+            "https://piston-data.mojang.com/v1/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x",
+        );
+        let conflict: MojangComponentManifest = serde_json::from_value(conflict).unwrap();
+        assert!(prepare_mojang_runtime_files(&conflict, &staging).is_err());
+
+        let mut no_java = valid_runtime_manifest();
+        no_java["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bin/java.exe");
+        let no_java: MojangComponentManifest = serde_json::from_value(no_java).unwrap();
+        assert!(prepare_mojang_runtime_files(&no_java, &staging)
+            .unwrap_err()
+            .contains("java.exe"));
+    }
+
+    #[test]
+    fn persists_local_runtime_registry_without_touching_java_file() {
+        let root = TempDir::new("local-registry");
+        let manager = JavaManager::new(root.path.clone());
+        let local_java = root.path.join("custom-jdk").join("bin").join("java.exe");
+        fs::create_dir_all(local_java.parent().unwrap()).unwrap();
+        fs::write(&local_java, b"placeholder").unwrap();
+        manager
+            .save_local_runtime_records(&[LocalRuntimeRecord {
+                executable: local_java.to_string_lossy().to_string(),
+                added_at: 123,
+            }])
+            .unwrap();
+
+        let reloaded = JavaManager::new(root.path.clone());
+        let records = reloaded.load_local_runtime_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].executable, local_java.to_string_lossy());
+        reloaded.remove_local_registration(&local_java).unwrap();
+        assert!(reloaded.load_local_runtime_records().unwrap().is_empty());
+        assert!(local_java.is_file());
+
+        fs::write(reloaded.local_registry_path(), b"{broken").unwrap();
+        assert!(reloaded.load_local_runtime_records().is_err());
+    }
+
+    #[test]
+    fn reads_managed_runtime_metadata_and_marks_corrupt_runtime_unavailable() {
+        let root = TempDir::new("metadata");
+        let manager = JavaManager::new(root.path.clone());
+        let runtime = manager
+            .managed_root()
+            .join("mojang-java-runtime-delta-win-x64");
+        fs::create_dir_all(runtime.join("bin")).unwrap();
+        let metadata = ManagedRuntimeMetadata {
+            schema_version: MANAGED_RUNTIME_SCHEMA_VERSION,
+            provider: "mojang".to_string(),
+            component: "java-runtime-delta".to_string(),
+            version: "21.0.13.1".to_string(),
+            major_version: 21,
+            architecture: "x64".to_string(),
+            manifest_sha1: "a".repeat(40),
+            installed_at: 123,
+        };
+        write_runtime_metadata(&runtime, &metadata).unwrap();
+        assert_eq!(read_runtime_metadata(&runtime).unwrap().major_version, 21);
+
+        let runtimes = manager.list_runtimes().unwrap();
+        let broken = runtimes
+            .iter()
+            .find(|candidate| candidate.executable.starts_with(&runtime))
+            .expect("corrupt managed runtime should remain visible");
+        assert!(!broken.available);
+        assert_eq!(broken.provider, "mojang");
+        assert_eq!(broken.component, "java-runtime-delta");
+        assert_eq!(broken.major_version, 21);
+        assert!(broken.error.is_some());
+    }
+
+    #[test]
+    fn matches_instance_runtime_by_path_components_and_protects_references() {
+        let root = TempDir::new("runtime-ref");
+        let runtime = root.path.join("runtime-win-x64");
+        let similar = root.path.join("runtime-win-x64-old");
+        fs::create_dir_all(runtime.join("bin")).unwrap();
+        fs::create_dir_all(similar.join("bin")).unwrap();
+        let executable = runtime.join("bin").join(java_executable_name());
+        let similar_executable = similar.join("bin").join(java_executable_name());
+        fs::write(&executable, b"placeholder").unwrap();
+        fs::write(&similar_executable, b"placeholder").unwrap();
+        let exact = test_instance("精确路径", &executable.to_string_lossy(), &root.path);
+        let root_path = test_instance("根目录", &runtime.to_string_lossy(), &root.path);
+        let similar_instance = test_instance(
+            "相似前缀",
+            &similar_executable.to_string_lossy(),
+            &root.path,
+        );
+        assert!(instance_uses_runtime(&exact, &runtime, &executable));
+        assert!(instance_uses_runtime(&root_path, &runtime, &executable));
+        assert!(!instance_uses_runtime(
+            &similar_instance,
+            &runtime,
+            &executable
+        ));
+
+        let manager = JavaManager::new(root.path.clone());
+        let managed_runtime = manager
+            .managed_root()
+            .join("mojang-java-runtime-delta-win-x64");
+        fs::create_dir_all(managed_runtime.join("bin")).unwrap();
+        let metadata = ManagedRuntimeMetadata {
+            schema_version: MANAGED_RUNTIME_SCHEMA_VERSION,
+            provider: "mojang".to_string(),
+            component: "java-runtime-delta".to_string(),
+            version: "21.0.13.1".to_string(),
+            major_version: 21,
+            architecture: "x64".to_string(),
+            manifest_sha1: "a".repeat(40),
+            installed_at: 123,
+        };
+        write_runtime_metadata(&managed_runtime, &metadata).unwrap();
+        let managed_executable = managed_runtime.join("bin").join(java_executable_name());
+        let using = vec![test_instance(
+            "受保护实例",
+            &managed_executable.to_string_lossy(),
+            &root.path,
+        )];
+        let error = manager
+            .remove_runtime(&using, &managed_executable)
+            .unwrap_err();
+        assert!(error.contains("受保护实例"));
+        assert!(managed_runtime.is_dir());
+
+        let local_java = root.path.join("local-jdk").join("bin").join("java.exe");
+        fs::create_dir_all(local_java.parent().unwrap()).unwrap();
+        fs::write(&local_java, b"placeholder").unwrap();
+        manager
+            .save_local_runtime_records(&[LocalRuntimeRecord {
+                executable: local_java.to_string_lossy().to_string(),
+                added_at: 123,
+            }])
+            .unwrap();
+        let using_local = vec![test_instance(
+            "本地受保护实例",
+            &local_java.to_string_lossy(),
+            &root.path,
+        )];
+        let local_error = manager
+            .remove_runtime(&using_local, &local_java)
+            .unwrap_err();
+        assert!(local_error.contains("本地受保护实例"));
+        assert_eq!(manager.load_local_runtime_records().unwrap().len(), 1);
     }
 }

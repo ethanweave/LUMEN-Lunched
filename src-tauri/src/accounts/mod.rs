@@ -708,6 +708,12 @@ impl AccountManager {
         token: OAuthTokenSet,
         context: &ProgressContext<'_>,
     ) -> Result<AccountState, (String, bool)> {
+        if token.access_token.trim().is_empty() {
+            return Err((
+                "Microsoft 登录响应缺少 Access Token，请重新登录".to_string(),
+                false,
+            ));
+        }
         let refresh_token = token.refresh_token.ok_or_else(|| {
             (
                 "Microsoft 登录响应未返回 Refresh Token，请确认应用已启用公共客户端流并允许 offline_access"
@@ -816,6 +822,7 @@ impl AccountManager {
             .check_entitlement(&minecraft.access_token)
             .await
             .map_err(|message| (message, false))?;
+        ensure_not_cancelled(context)?;
         let profile = self
             .services
             .fetch_profile(&minecraft.access_token)
@@ -1063,6 +1070,7 @@ impl AccountManager {
                 message,
             })?;
         if identity.profile.id != account_id {
+            let _ = self.secret_store.delete(account_id);
             return Err(RefreshFailure {
                 needs_reauth: true,
                 message: "刷新后的 Minecraft 档案与已保存账号不一致，请重新登录".to_string(),

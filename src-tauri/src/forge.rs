@@ -3,7 +3,7 @@ use crate::java::JavaManager;
 use crate::modloaders::{FabricInstallResult, FabricLoaderSummary, ModLoaderState};
 use crate::vanilla::download::{
     fetch_bytes_with_retry, make_client, normalize_sha1, now_millis, safe_relative_path, sha1_file,
-    storage_segment, validate_version_id, write_atomic_json,
+    storage_segment, validate_version_id, write_atomic_json, DownloadError,
 };
 use crate::vanilla::metadata::merge_version_values;
 use crate::vanilla::VanillaManager;
@@ -11,17 +11,26 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::process::Stdio;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 const MAVEN: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
 const PROMOTIONS: &str =
     "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+const INSTALLER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const INSTALLER_STOP_GRACE: Duration = Duration::from_secs(5);
+const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
 pub struct ForgeManager {
     root: PathBuf,
     client: Client,
     lock: tokio::sync::Mutex<()>,
+    install_cancel: Arc<AtomicBool>,
 }
 
 impl ForgeManager {
@@ -30,29 +39,47 @@ impl ForgeManager {
             root,
             client: make_client().unwrap_or_else(|_| Client::new()),
             lock: tokio::sync::Mutex::new(()),
+            install_cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn cancel_install(&self) -> bool {
+        self.install_cancel.store(true, Ordering::SeqCst);
+        true
     }
 
     pub async fn list_forge_versions(
         &self,
         minecraft: &str,
     ) -> Result<Vec<FabricLoaderSummary>, String> {
-        let minecraft = validate_version_id(minecraft)?;
         let cancel = AtomicBool::new(false);
+        self.list_forge_versions_cancellable(minecraft, &cancel)
+            .await
+    }
+
+    async fn list_forge_versions_cancellable(
+        &self,
+        minecraft: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<FabricLoaderSummary>, String> {
+        let minecraft = validate_version_id(minecraft)?;
         let metadata = fetch_bytes_with_retry(
             &self.client,
             &format!("{MAVEN}/maven-metadata.xml"),
             None,
-            &cancel,
+            cancel,
         )
         .await
-        .map_err(|error| format!("读取 Forge 版本失败：{error:?}"))?;
+        .map_err(|error| forge_download_error("读取 Forge 版本失败", error))?;
         let metadata =
             String::from_utf8(metadata).map_err(|_| "Forge 版本列表格式无效".to_string())?;
-        let promotions = fetch_bytes_with_retry(&self.client, PROMOTIONS, None, &cancel)
+        let promotions = fetch_bytes_with_retry(&self.client, PROMOTIONS, None, cancel)
             .await
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Forge 安装已取消".to_string());
+        }
         let recommended = promotions
             .as_ref()
             .and_then(|value| value.get("promos"))
@@ -119,8 +146,31 @@ impl ForgeManager {
         id: &str,
         version: Option<&str>,
     ) -> Result<FabricInstallResult, String> {
-        self.run(Some(app), instances, vanilla, java, id, version)
+        self.run(Some(app), instances, vanilla, java, id, version, None)
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_with_cancel(
+        &self,
+        app: &AppHandle,
+        instances: &InstanceManager,
+        vanilla: &VanillaManager,
+        java: &JavaManager,
+        id: &str,
+        version: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<FabricInstallResult, String> {
+        self.run(
+            Some(app),
+            instances,
+            vanilla,
+            java,
+            id,
+            version,
+            Some(cancel),
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -132,9 +182,11 @@ impl ForgeManager {
         id: &str,
         version: Option<&str>,
     ) -> Result<FabricInstallResult, String> {
-        self.run(None, instances, vanilla, java, id, version).await
+        self.run(None, instances, vanilla, java, id, version, None)
+            .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         app: Option<&AppHandle>,
@@ -143,14 +195,27 @@ impl ForgeManager {
         java: &JavaManager,
         id: &str,
         requested: Option<&str>,
+        external_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<FabricInstallResult, String> {
         let _lock = self.lock.lock().await;
+        let cancel = match external_cancel {
+            Some(cancel) => cancel,
+            None => {
+                self.install_cancel.store(false, Ordering::SeqCst);
+                self.install_cancel.clone()
+            }
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Forge 安装已取消".to_string());
+        }
         let instance = instances.resolve_instance(id)?;
         if instance.mod_loader != "forge" {
             return Err("实例未选择 Forge".into());
         }
         let minecraft = validate_version_id(&instance.minecraft_version)?;
-        let versions = self.list_forge_versions(&minecraft).await?;
+        let versions = self
+            .list_forge_versions_cancellable(&minecraft, &cancel)
+            .await?;
         let selected = requested
             .filter(|value| !value.trim().is_empty())
             .and_then(|value| versions.iter().find(|entry| entry.version == value.trim()))
@@ -210,18 +275,20 @@ impl ForgeManager {
             let coordinate = format!("{minecraft}-{version}");
             let filename = format!("forge-{coordinate}-installer.jar");
             let url = format!("{MAVEN}/{coordinate}/{filename}");
-            let cancel = AtomicBool::new(false);
             emit("downloading", "正在下载并校验 Forge 安装器…", 20.0);
             let checksum =
                 fetch_bytes_with_retry(&self.client, &format!("{url}.sha1"), None, &cancel)
                     .await
-                    .map_err(|error| format!("读取 Forge 校验值失败：{error:?}"))?;
+                    .map_err(|error| forge_download_error("读取 Forge 校验值失败", error))?;
             let checksum = normalize_sha1(
                 std::str::from_utf8(&checksum).map_err(|_| "Forge 校验值格式无效".to_string())?,
             )?;
             let installer = fetch_bytes_with_retry(&self.client, &url, Some(&checksum), &cancel)
                 .await
-                .map_err(|error| format!("下载 Forge 安装器失败：{error:?}"))?;
+                .map_err(|error| forge_download_error("下载 Forge 安装器失败", error))?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Forge 安装已取消".to_string());
+            }
             fs::write(work.join("installer.jar"), installer).map_err(|error| error.to_string())?;
             fs::write(work.join("launcher_profiles.json"), b"{\"profiles\":{}}")
                 .map_err(|error| error.to_string())?;
@@ -241,17 +308,21 @@ impl ForgeManager {
             )
             .map_err(|error| format!("准备客户端失败：{error}"))?;
             emit("installing", "正在运行 Forge 安装器…", 40.0);
-            let output = tokio::process::Command::new(&runtime.executable)
+            let mut installer_command = tokio::process::Command::new(&runtime.executable);
+            installer_command
                 .arg("-jar")
                 .arg(work.join("installer.jar"))
                 .arg("--installClient")
                 .arg(&work)
                 .current_dir(&work)
-                .output()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            wait_for_forge_installer(installer_command, &cancel, INSTALLER_TIMEOUT)
                 .await
-                .map_err(|error| format!("运行 Forge 安装器失败：{error}"))?;
-            if !output.status.success() {
-                return Err(format!("Forge 安装器退出失败（{}）", output.status));
+                .map_err(forge_installer_error)?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Forge 安装已取消".to_string());
             }
             emit("merging", "正在整理 Forge 启动配置…", 80.0);
             let profile_id = format!("{minecraft}-forge-{version}");
@@ -334,10 +405,242 @@ impl ForgeManager {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ForgeInstallerWaitError {
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
+enum InstallerWaitOutcome {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    Cancelled,
+    TimedOut,
+}
+
+async fn wait_for_forge_installer(
+    mut command: tokio::process::Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), ForgeInstallerWaitError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(ForgeInstallerWaitError::Cancelled);
+    }
+    command.kill_on_drop(true);
+    let mut child = command.spawn().map_err(|error| {
+        ForgeInstallerWaitError::Failed(format!("无法启动 Forge 安装器：{error}"))
+    })?;
+    let outcome = tokio::select! {
+        result = child.wait() => InstallerWaitOutcome::Exited(result),
+        _ = wait_for_installer_cancellation(cancel) => InstallerWaitOutcome::Cancelled,
+        _ = tokio::time::sleep(timeout) => InstallerWaitOutcome::TimedOut,
+    };
+    match outcome {
+        InstallerWaitOutcome::Exited(Ok(status)) if status.success() => Ok(()),
+        InstallerWaitOutcome::Exited(Ok(status)) => Err(ForgeInstallerWaitError::Failed(format!(
+            "Forge 安装器退出失败（{status}）"
+        ))),
+        InstallerWaitOutcome::Exited(Err(error)) => {
+            let cleanup = terminate_installer_process(&mut child).await;
+            Err(ForgeInstallerWaitError::Failed(match cleanup {
+                Ok(()) => format!("等待 Forge 安装器失败：{error}"),
+                Err(cleanup_error) => {
+                    format!("等待 Forge 安装器失败：{error}；{cleanup_error}")
+                }
+            }))
+        }
+        InstallerWaitOutcome::Cancelled => {
+            terminate_installer_process(&mut child)
+                .await
+                .map_err(|error| {
+                    ForgeInstallerWaitError::Failed(format!("取消 Forge 安装器后清理失败：{error}"))
+                })?;
+            Err(ForgeInstallerWaitError::Cancelled)
+        }
+        InstallerWaitOutcome::TimedOut => {
+            terminate_installer_process(&mut child)
+                .await
+                .map_err(|error| {
+                    ForgeInstallerWaitError::Failed(format!("Forge 安装器超时后清理失败：{error}"))
+                })?;
+            Err(ForgeInstallerWaitError::TimedOut)
+        }
+    }
+}
+
+async fn wait_for_installer_cancellation(cancel: &AtomicBool) {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(CANCELLATION_POLL_INTERVAL).await;
+    }
+}
+
+async fn terminate_installer_process(child: &mut tokio::process::Child) -> Result<(), String> {
+    child
+        .start_kill()
+        .map_err(|error| format!("无法终止 Forge 安装器进程：{error}"))?;
+    match tokio::time::timeout(INSTALLER_STOP_GRACE, child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!("等待 Forge 安装器退出失败：{error}")),
+        Err(_) => Err("终止 Forge 安装器后等待其退出超时".to_string()),
+    }
+}
+
+fn forge_installer_error(error: ForgeInstallerWaitError) -> String {
+    match error {
+        ForgeInstallerWaitError::Cancelled => "Forge 安装器运行已取消".to_string(),
+        ForgeInstallerWaitError::TimedOut => "Forge 安装器运行超时".to_string(),
+        ForgeInstallerWaitError::Failed(message) => {
+            format!("Forge 安装器运行失败：{message}")
+        }
+    }
+}
+
+fn forge_download_error(context: &str, error: DownloadError) -> String {
+    match error {
+        DownloadError::Cancelled | DownloadError::Stopped => {
+            format!("{context}（已取消）")
+        }
+        DownloadError::TimedOut(message) => format!("{context}（超时）：{message}"),
+        DownloadError::Failed(message) => format!("{context}：{message}"),
+    }
+}
+
 fn valid_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
         && version
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::Instant;
+
+    fn sleeper_command(pid_file: &Path) -> tokio::process::Command {
+        let literal = pid_file.display().to_string().replace('\'', "''");
+        let script = format!(
+            "[System.IO.File]::WriteAllText('{literal}', [string]$PID); Start-Sleep -Seconds 30"
+        );
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    async fn wait_for_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Ok(content) = fs::read_to_string(path) {
+                if let Ok(pid) = content.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "安装器测试进程未写出 PID");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn process_is_running(pid: u32) -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+        true
+    }
+
+    fn test_root(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "lumen-forge-{label}-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn installer_timeout_terminates_process_and_releases_global_lock() {
+        let root = test_root("timeout");
+        let manager = ForgeManager::new(root.clone());
+        let pid_file = root.join("installer.pid");
+        let cancel = manager.install_cancel.clone();
+        let (result, pid) = {
+            let _guard = manager.lock.lock().await;
+            tokio::join!(
+                wait_for_forge_installer(
+                    sleeper_command(&pid_file),
+                    &cancel,
+                    Duration::from_secs(2),
+                ),
+                wait_for_pid_file(&pid_file),
+            )
+        };
+        assert_eq!(result, Err(ForgeInstallerWaitError::TimedOut));
+        assert!(!process_is_running(pid));
+        assert!(manager.lock.try_lock().is_ok(), "超时后全局安装锁必须释放");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn installer_cancellation_terminates_process_and_releases_global_lock() {
+        let root = test_root("cancel");
+        let manager = ForgeManager::new(root.clone());
+        let pid_file = root.join("installer.pid");
+        let cancel = manager.install_cancel.clone();
+        let (result, pid) = {
+            let _guard = manager.lock.lock().await;
+            tokio::join!(
+                wait_for_forge_installer(
+                    sleeper_command(&pid_file),
+                    &cancel,
+                    Duration::from_secs(10),
+                ),
+                async {
+                    let pid = wait_for_pid_file(&pid_file).await;
+                    manager.cancel_install();
+                    pid
+                },
+            )
+        };
+        assert_eq!(result, Err(ForgeInstallerWaitError::Cancelled));
+        assert!(!process_is_running(pid));
+        assert!(manager.lock.try_lock().is_ok(), "取消后全局安装锁必须释放");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn installer_non_zero_exit_is_an_ordinary_failure() {
+        let cancel = AtomicBool::new(false);
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let error = wait_for_forge_installer(command, &cancel, Duration::from_secs(5))
+            .await
+            .expect_err("non-zero installer exit must fail");
+        assert!(matches!(
+            error,
+            ForgeInstallerWaitError::Failed(message) if message.contains("退出失败")
+        ));
+    }
 }

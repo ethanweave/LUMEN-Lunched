@@ -1,23 +1,46 @@
-import { CheckCircle2 } from "lucide-react";
+import { CircleAlert, CheckCircle2, Info } from "lucide-react";
 import type { ToastMessage } from "../types";
+
+function toastKind(toast: ToastMessage) {
+  if (toast.tone) return toast.tone;
+  return /失败|错误|无法|不能|不可用/.test(toast.message) ? "error" : "info";
+}
 
 export function Toast({ toast }: { toast: ToastMessage | null }) {
   if (!toast) return null;
+  const kind = toastKind(toast);
+  const Icon =
+    kind === "error"
+      ? CircleAlert
+      : kind === "success"
+        ? CheckCircle2
+        : Info;
 
   return (
     <div
       key={toast.id}
-      role="status"
-      aria-live="polite"
-      className="toast-enter pointer-events-none fixed top-[60px] left-1/2 z-[90] flex -translate-x-1/2 items-center gap-3 rounded-2xl border border-white/12 bg-[#0b1714]/88 px-4 py-3 shadow-[0_22px_70px_rgba(0,0,0,.45)] backdrop-blur-2xl"
+      role={kind === "error" ? "alert" : "status"}
+      aria-live={kind === "error" ? "assertive" : "polite"}
+      className="toast toast-enter pointer-events-none fixed right-6 bottom-6 z-[90] flex max-w-[520px] items-start gap-3 px-4 py-3"
     >
-      <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-[#a8f57a]/12 text-[#c9ff92]">
-        <CheckCircle2 size={17} strokeWidth={2} />
-      </span>
-      <span>
-        <span className="block text-[12px] font-semibold text-white/94">{toast.message}</span>
+      <Icon
+        size={17}
+        className={`mt-0.5 shrink-0 ${
+          kind === "error"
+            ? "text-danger"
+            : kind === "success"
+              ? "text-success"
+              : "text-secondary"
+        }`}
+      />
+      <span className="min-w-0">
+        <span className="block text-[13px] font-semibold text-primary">
+          {toast.message}
+        </span>
         {toast.detail && (
-          <span className="mt-0.5 block text-[10px] text-white/48">{toast.detail}</span>
+          <span className="mt-0.5 block text-xs leading-5 text-secondary">
+            {toast.detail}
+          </span>
         )}
       </span>
     </div>

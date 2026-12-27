@@ -359,7 +359,11 @@ async fn write_response(
         405 => "Method Not Allowed",
         _ => "Error",
     };
-    let accent = if success { "#b8ff80" } else { "#ff9b8c" };
+    let status_color = if success {
+        "var(--status-success)"
+    } else {
+        "var(--status-error)"
+    };
     let title = if success {
         "登录成功"
     } else if message.contains("取消") {
@@ -368,7 +372,7 @@ async fn write_response(
         "登录未能完成"
     };
     let body = format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>LUMEN · {title}</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#040a08;color:#f5fff8;font-family:Segoe UI,Microsoft YaHei,sans-serif}}main{{width:min(420px,calc(100vw - 40px));padding:34px;border:1px solid rgba(255,255,255,.12);border-radius:26px;background:#081410;box-shadow:0 30px 100px rgba(0,0,0,.5);text-align:center}}b{{display:block;font-size:23px;margin:14px 0 8px}}p{{margin:0;color:rgba(255,255,255,.58);line-height:1.7}}.dot{{width:46px;height:5px;border-radius:999px;background:{accent};margin:0 auto 18px}}</style></head><body><main><div class=\"dot\"></div><b>{title}</b><p>{message}。你可以关闭此页面并返回 LUMEN Launcher。</p></main></body></html>"
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>LUMEN · {title}</title><style>:root{{color-scheme:light;--canvas:#f5f5f7;--surface:#ffffff;--border:#d8d8dd;--primary:#1d1d1f;--secondary:#5f5f66;--status-success:#1d1d1f;--status-error:#c90016}}@media(prefers-color-scheme:dark){{:root{{color-scheme:dark;--canvas:#1c1c1e;--surface:#2c2c2e;--border:#48484a;--primary:#f5f5f7;--secondary:#a8a8ad;--status-success:#f5f5f7;--status-error:#ff6961}}}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--canvas);color:var(--primary);font-family:\"Segoe UI Variable Text\",\"Segoe UI Variable\",\"Microsoft YaHei UI\",\"Microsoft YaHei\",sans-serif}}main{{width:min(420px,calc(100vw - 40px));padding:32px;border:1px solid var(--border);border-radius:14px;background:var(--surface);box-shadow:0 16px 44px rgba(0,0,0,.12);text-align:center}}b{{display:block;font-size:23px;margin:14px 0 8px;font-weight:600}}p{{margin:0;color:var(--secondary);font-size:14px;line-height:1.6}}.dot{{width:32px;height:3px;border-radius:999px;background:{status_color};margin:0 auto 18px}}</style></head><body><main><div class=\"dot\"></div><b>{title}</b><p>{message}。可关闭此页面并返回 LUMEN Launcher。</p></main></body></html>"
     );
     let headers = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\n\r\n",

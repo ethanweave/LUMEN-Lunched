@@ -17,7 +17,7 @@ use accounts::{
 use forge::ForgeManager;
 use game::{GameIdentity, GameLaunchSnapshot, GameLogEntry, GameManager};
 use instances::{InstanceInput, InstanceManager, LauncherState};
-use java::{JavaManager, ManagedJava};
+use java::{JavaInstallJob, JavaManager, ManagedJava};
 use modloaders::{FabricInstallResult, FabricLoaderSummary, FabricManager, ModLoaderState};
 use modpacks::{
     InstalledModpack, ModpackArchiveInspection, ModpackExportResult, ModpackInstallResult,
@@ -30,6 +30,7 @@ use modrinth::{
 };
 use prism_import::{PrismImportResult, PrismInstancePreview};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Manager, State};
 use vanilla::metadata::VanillaManifest;
@@ -74,6 +75,14 @@ fn get_system_info(app: tauri::AppHandle) -> SystemInfo {
 }
 
 #[tauri::command]
+fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    window.show().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn get_launcher_state(manager: State<'_, InstanceManager>) -> Result<LauncherState, String> {
     manager.launcher_state()
 }
@@ -89,26 +98,32 @@ fn create_instance(
 #[tauri::command]
 fn update_instance(
     manager: State<'_, InstanceManager>,
+    game: State<'_, GameManager>,
     id: String,
     input: InstanceInput,
 ) -> Result<LauncherState, String> {
+    let _operation = game.reserve_instance_operation(&id, "修改实例配置")?;
     manager.update_instance(id, input)
 }
 
 #[tauri::command]
 fn rename_instance(
     manager: State<'_, InstanceManager>,
+    game: State<'_, GameManager>,
     id: String,
     name: String,
 ) -> Result<LauncherState, String> {
+    let _operation = game.reserve_instance_operation(&id, "重命名实例")?;
     manager.rename_instance(id, name)
 }
 
 #[tauri::command]
 fn delete_instance(
     manager: State<'_, InstanceManager>,
+    game: State<'_, GameManager>,
     id: String,
 ) -> Result<LauncherState, String> {
+    let _operation = game.reserve_instance_operation(&id, "删除实例")?;
     manager.delete_instance(id)
 }
 
@@ -175,9 +190,11 @@ async fn install_vanilla_version(
     app: tauri::AppHandle,
     instances: State<'_, InstanceManager>,
     manager: State<'_, VanillaManager>,
+    game: State<'_, GameManager>,
     instance_id: String,
     version_id: String,
 ) -> Result<InstallResult, String> {
+    let _operation = game.reserve_instance_operation(&instance_id, "重新安装 Minecraft")?;
     manager
         .install(&app, &instances, &instance_id, &version_id)
         .await
@@ -285,8 +302,62 @@ async fn logout_microsoft_account(
 }
 
 #[tauri::command]
-fn get_java_runtimes(java: State<'_, JavaManager>) -> Result<Vec<ManagedJava>, String> {
-    Ok(java.list_runtimes())
+async fn get_java_runtimes(java: State<'_, JavaManager>) -> Result<Vec<ManagedJava>, String> {
+    let manager = java.inner().clone();
+    tokio::task::spawn_blocking(move || manager.list_runtimes())
+        .await
+        .map_err(|error| format!("读取 Java Runtime 列表失败：{error}"))?
+}
+
+#[tauri::command]
+async fn add_local_java_runtime(
+    java: State<'_, JavaManager>,
+    path: String,
+) -> Result<ManagedJava, String> {
+    let manager = java.inner().clone();
+    tokio::task::spawn_blocking(move || manager.add_local_runtime(&path))
+        .await
+        .map_err(|error| format!("添加本地 Java Runtime 失败：{error}"))?
+}
+
+#[tauri::command]
+async fn remove_java_runtime(
+    java: State<'_, JavaManager>,
+    instances: State<'_, InstanceManager>,
+    game: State<'_, GameManager>,
+    executable: String,
+) -> Result<Vec<ManagedJava>, String> {
+    let _operation = game.reserve_runtime_operation("删除 Java Runtime")?;
+    let instance_list = instances.launcher_state()?.instances;
+    let manager = java.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        manager.remove_runtime(&instance_list, &PathBuf::from(executable))
+    })
+    .await
+    .map_err(|error| format!("删除 Java Runtime 失败：{error}"))?
+}
+
+#[tauri::command]
+fn start_java_runtime_install(
+    app: tauri::AppHandle,
+    java: State<'_, JavaManager>,
+    major_version: u32,
+) -> Result<JavaInstallJob, String> {
+    java.start_install(Some(app), major_version)
+}
+
+#[tauri::command]
+fn cancel_java_runtime_install(
+    app: tauri::AppHandle,
+    java: State<'_, JavaManager>,
+    job_id: String,
+) -> Result<JavaInstallJob, String> {
+    java.cancel_install(Some(&app), &job_id)
+}
+
+#[tauri::command]
+fn get_java_runtime_job(java: State<'_, JavaManager>) -> Option<JavaInstallJob> {
+    java.current_install_job()
 }
 
 #[tauri::command]
@@ -344,15 +415,18 @@ async fn list_forge_loaders(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn install_forge_loader(
     app: tauri::AppHandle,
     instances: State<'_, InstanceManager>,
     vanilla: State<'_, VanillaManager>,
     java: State<'_, JavaManager>,
     manager: State<'_, ForgeManager>,
+    game: State<'_, GameManager>,
     instance_id: String,
     loader_version: Option<String>,
 ) -> Result<FabricInstallResult, String> {
+    let _operation = game.reserve_instance_operation(&instance_id, "安装 Forge")?;
     manager
         .install(
             &app,
@@ -384,9 +458,11 @@ async fn install_fabric_loader(
     instances: State<'_, InstanceManager>,
     vanilla: State<'_, VanillaManager>,
     manager: State<'_, FabricManager>,
+    game: State<'_, GameManager>,
     instance_id: String,
     loader_version: Option<String>,
 ) -> Result<FabricInstallResult, String> {
+    let _operation = game.reserve_instance_operation(&instance_id, "安装加载器")?;
     manager
         .install(
             &app,
@@ -458,9 +534,11 @@ async fn install_modrinth_version(
     app: tauri::AppHandle,
     instances: State<'_, InstanceManager>,
     manager: State<'_, ModrinthManager>,
+    game: State<'_, GameManager>,
     instance_id: String,
     version_id: String,
 ) -> Result<ModInstallResult, String> {
+    let _operation = game.reserve_instance_operation(&instance_id, "安装 Mod")?;
     manager
         .install_version(&app, &instances, &instance_id, &version_id)
         .await
@@ -597,6 +675,7 @@ async fn check_modpack_updates(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_modpack(
     app: tauri::AppHandle,
     instances: State<'_, InstanceManager>,
@@ -629,27 +708,41 @@ async fn export_modpack(
     app: tauri::AppHandle,
     instances: State<'_, InstanceManager>,
     manager: State<'_, ModpackManager>,
+    game: State<'_, GameManager>,
     instance_id: String,
     destination_path: String,
 ) -> Result<ModpackExportResult, String> {
     manager
-        .export_modpack(Some(&app), &instances, &instance_id, &destination_path)
+        .export_modpack(
+            Some(&app),
+            &instances,
+            &game,
+            &instance_id,
+            &destination_path,
+        )
         .await
 }
 
 #[tauri::command]
-fn cancel_modpack_operation(manager: State<'_, ModpackManager>) -> bool {
-    manager.cancel_operation()
+fn cancel_modpack_operation(
+    manager: State<'_, ModpackManager>,
+    forge: State<'_, ForgeManager>,
+) -> bool {
+    let modpack_cancelled = manager.cancel_operation();
+    let forge_cancelled = forge.cancel_install();
+    modpack_cancelled || forge_cancelled
 }
 
 #[tauri::command]
 fn set_mod_enabled(
     instances: State<'_, InstanceManager>,
     manager: State<'_, ModrinthManager>,
+    game: State<'_, GameManager>,
     instance_id: String,
     project_id: String,
     enabled: bool,
 ) -> Result<Vec<InstalledMod>, String> {
+    let _operation = game.reserve_instance_operation(&instance_id, "切换 Mod 状态")?;
     manager.set_enabled(&instances, &instance_id, &project_id, enabled)
 }
 
@@ -657,9 +750,11 @@ fn set_mod_enabled(
 fn delete_installed_mod(
     instances: State<'_, InstanceManager>,
     manager: State<'_, ModrinthManager>,
+    game: State<'_, GameManager>,
     instance_id: String,
     project_id: String,
 ) -> Result<Vec<InstalledMod>, String> {
+    let _operation = game.reserve_instance_operation(&instance_id, "删除 Mod")?;
     manager.delete(&instances, &instance_id, &project_id)
 }
 
@@ -673,8 +768,14 @@ async fn launch_instance(
     mods: State<'_, ModrinthManager>,
     instance_id: String,
 ) -> Result<GameLaunchSnapshot, String> {
-    mods.prepare_launch(&instances, &instance_id)?;
-    let identity = accounts.launch_identity().await?;
+    let reservation = game.begin_launch(&app, &instances, &instance_id)?;
+    if let Err(error) = mods.prepare_launch(&instances, &instance_id) {
+        return Err(game.fail_launch(reservation, &error));
+    }
+    let identity = match accounts.launch_identity().await {
+        Ok(identity) => identity,
+        Err(error) => return Err(game.fail_launch(reservation, &error)),
+    };
     let game_identity = GameIdentity {
         uuid: identity.uuid,
         name: identity.name,
@@ -683,13 +784,18 @@ async fn launch_instance(
         user_type: identity.user_type,
         client_id: String::new(),
     };
-    game.launch(&app, &instances, &java, &instance_id, game_identity)
+    game.launch_reserved(reservation, &java, game_identity)
         .await
 }
 
 #[tauri::command]
 fn stop_game_process(game: State<'_, GameManager>) -> Result<bool, String> {
     game.stop()
+}
+
+#[tauri::command]
+fn open_game_artifact(game: State<'_, GameManager>, kind: String) -> Result<(), String> {
+    game.open_artifact(&kind)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -708,7 +814,9 @@ pub fn run() {
             app.manage(InstanceManager::new(data_dir.clone()));
             app.manage(VanillaManager::new(data_dir.clone()));
             app.manage(JavaManager::new(data_dir.clone()));
-            app.manage(GameManager::new(data_dir.clone()));
+            let game_manager = GameManager::new(data_dir.clone());
+            game_manager.start_recovery_monitor(app.handle().clone());
+            app.manage(game_manager);
             app.manage(FabricManager::new(data_dir.clone()));
             app.manage(ForgeManager::new(data_dir.clone()));
             app.manage(ModrinthManager::new());
@@ -719,6 +827,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_system_info,
+            show_main_window,
             get_launcher_state,
             create_instance,
             update_instance,
@@ -745,6 +854,11 @@ pub fn run() {
             switch_microsoft_account,
             logout_microsoft_account,
             get_java_runtimes,
+            add_local_java_runtime,
+            remove_java_runtime,
+            start_java_runtime_install,
+            cancel_java_runtime_install,
+            get_java_runtime_job,
             install_java_runtime,
             get_game_state,
             get_game_logs,
@@ -776,7 +890,8 @@ pub fn run() {
             export_modpack,
             cancel_modpack_operation,
             launch_instance,
-            stop_game_process
+            stop_game_process,
+            open_game_artifact
         ])
         .run(tauri::generate_context!())
         .expect("error while running LUMEN Launcher");

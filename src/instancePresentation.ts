@@ -1,52 +1,6 @@
 import type { Instance, ManagedInstance } from "./types";
 import type { ModLoader } from "./types";
 
-interface VisualTheme {
-  art: string;
-  accent: string;
-}
-
-interface SeedVisual extends VisualTheme {
-  englishName: string;
-  tagline: string;
-  season: string;
-}
-
-const visualThemes: VisualTheme[] = [
-  { art: "/art/twilight-vale.jpg", accent: "#a8f57a" },
-  { art: "/art/frostspine.jpg", accent: "#83e9f4" },
-  { art: "/art/emberlands.jpg", accent: "#ffbd75" },
-];
-
-const seedVisuals: Record<string, SeedVisual> = {
-  "twilight-vale": {
-    englishName: "TWILIGHT VALE",
-    tagline: "在晨雾散尽之前，去看看瀑布另一端的遗迹。",
-    season: "SEASON 02",
-    ...visualThemes[0],
-  },
-  frostspine: {
-    englishName: "FROSTSPINE",
-    tagline: "极光落下时，雪原深处会亮起古老灯塔。",
-    season: "WINTER UPDATE",
-    ...visualThemes[1],
-  },
-  emberlands: {
-    englishName: "EMBERLANDS",
-    tagline: "沿着风蚀峡谷，寻找落日之前的最后一座营地。",
-    season: "BUILD DIARY",
-    ...visualThemes[2],
-  },
-};
-
-function themeForId(id: string) {
-  let hash = 0;
-  for (const character of id) {
-    hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
-  }
-  return visualThemes[hash % visualThemes.length];
-}
-
 export function formatMemory(memoryMb: number) {
   if (memoryMb >= 1024) {
     const gigabytes = memoryMb / 1024;
@@ -114,19 +68,5 @@ export function formatDateTime(timestamp: number) {
 }
 
 export function toInstanceView(managed: ManagedInstance): Instance {
-  const preset = seedVisuals[managed.id];
-  const theme = preset ?? themeForId(managed.id);
-  return {
-    ...managed,
-    art: theme.art,
-    accent: theme.accent,
-    englishName:
-      preset?.englishName ?? `MINECRAFT ${managed.minecraftVersion.toUpperCase()}`,
-    tagline:
-      preset?.tagline ??
-      `独立游戏目录 · ${formatMemory(managed.memoryMb)} 内存 · ${
-        managed.javaPath.trim() ? `Java · ${formatJava(managed.javaPath)}` : "Java 自动检测"
-      }`,
-    season: preset?.season ?? "LOCAL INSTANCE",
-  };
+  return { ...managed };
 }

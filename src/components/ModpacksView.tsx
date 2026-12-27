@@ -8,14 +8,12 @@ import {
   ExternalLink,
   FileUp,
   FolderOpen,
-  HardDrive,
   Info,
   LoaderCircle,
   PackageOpen,
   RefreshCw,
   Search,
   ShieldAlert,
-  Sparkles,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -132,102 +130,102 @@ function InstalledModpackRow({
   );
 
   return (
-    <article className="rounded-[23px] border border-white/9 bg-[#07120f]/64 p-4 shadow-[0_20px_58px_rgba(0,0,0,.24)] backdrop-blur-2xl transition hover:border-white/16">
+    <article className="card p-4">
       <div className="flex flex-wrap items-center gap-4">
         <ModpackIcon
           source={pack.iconUrl}
           alt={pack.title}
-          className="size-[68px] rounded-[20px] border border-white/11"
+          className="size-14 rounded-[var(--radius-medium)] border border-border"
         />
         <div className="min-w-[260px] flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="truncate text-[15px] font-semibold tracking-[-0.02em] text-white/94">
+            <h3 className="truncate text-[15px] font-semibold text-primary">
               {pack.title}
             </h3>
-            <span className="rounded-full border border-white/8 bg-white/[0.035] px-2 py-0.5 font-mono text-[8px] text-white/48">
+            <span className="badge font-code">
               {pack.versionNumber}
             </span>
-            <span className="rounded-full border border-white/8 bg-black/18 px-2 py-0.5 text-[7px] font-semibold text-white/42">
+            <span className="badge">
               {formatPackSource(pack.source)}
             </span>
             {isSelected && (
-              <span className="flex items-center gap-1 rounded-full border border-[#c5ff91]/16 bg-[#a8f57a]/8 px-2 py-0.5 text-[7px] font-semibold text-[#d2ffa2]">
-                <span className="size-1 rounded-full bg-[#b8ff7f]" />
+              <span className="badge badge-success">
+                <span className="status-dot status-dot-success" />
                 当前实例
               </span>
             )}
             {isRunning && (
-              <span className="rounded-full border border-[#ffd08d]/16 bg-[#ffd08d]/8 px-2 py-0.5 text-[7px] font-semibold text-[#ffe0aa]">
+              <span className="badge badge-warning">
+                <span className="status-dot status-dot-warning" />
                 运行中
               </span>
             )}
           </div>
 
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-[8px] text-white/34">
-            <span className="max-w-[230px] truncate text-white/52">
+          <div className="meta mt-2 flex flex-wrap items-center gap-2">
+            <span className="max-w-[230px] truncate text-secondary">
               实例「{pack.instanceName}」
             </span>
-            <span className="size-0.5 rounded-full bg-white/20" />
+            <span className="text-tertiary">·</span>
             <span>Minecraft {pack.minecraftVersion}</span>
-            <span className="size-0.5 rounded-full bg-white/20" />
+            <span className="text-tertiary">·</span>
             <span>{formatLoaderVersion(pack.loader, pack.loaderVersion)}</span>
-            <span className="size-0.5 rounded-full bg-white/20" />
+            <span className="text-tertiary">·</span>
             <span>
               {pack.fileCount} 个文件 · {formatBytes(pack.totalBytes)}
             </span>
-            <span className="size-0.5 rounded-full bg-white/20" />
+            <span className="text-tertiary">·</span>
             <span>{formatUpdatedAt(pack.updatedAt)}</span>
           </div>
 
-          <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[8px]">
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
             {!hasUpdateSource ? (
               <>
-                <span className="flex items-center gap-1.5 rounded-full border border-white/8 bg-white/[0.03] px-2.5 py-1 text-white/46">
-                  <Info size={10} />
-                  本地导入 · 无更新源
+                <span className="badge">
+                  <Info size={12} />
+                  无更新源
                 </span>
-                <span className="text-white/28">
-                  可继续导出为 .mrpack，但不会连接 Modrinth 检查更新
+                <span className="meta">
+                  可导出为 .mrpack，不会检查 Modrinth 更新
                 </span>
               </>
             ) : info?.error ? (
-              <>
-                <span
-                  className="flex max-w-[420px] items-center gap-1.5 truncate rounded-full border border-[#ff9585]/16 bg-[#ff7d6c]/8 px-2.5 py-1 text-[#ffc0b6]"
-                  title={info.error}
-                >
-                  <AlertTriangle size={10} className="shrink-0" />
-                  更新检查失败 · {info.error}
-                </span>
-              </>
+              <span
+                className="badge badge-danger max-w-[420px] truncate"
+                title={info.error}
+              >
+                <AlertTriangle size={12} className="shrink-0" />
+                更新检查失败 · {info.error}
+              </span>
             ) : updateChecking && !info ? (
-              <span className="flex items-center gap-1.5 rounded-full border border-white/8 bg-white/[0.03] px-2.5 py-1 text-white/42">
-                <LoaderCircle size={10} className="animate-spin text-[#c9ff99]" />
+              <span className="badge">
+                <LoaderCircle size={12} className="animate-spin" />
                 正在检查 Modrinth 更新…
               </span>
             ) : info?.updateAvailable ? (
               <>
-                <span className="flex items-center gap-1.5 rounded-full border border-[#ffd08d]/16 bg-[#ffd08d]/8 px-2.5 py-1 font-semibold text-[#ffe0aa]">
-                  <RefreshCw size={10} />
+                <span className="badge badge-warning">
+                  <RefreshCw size={12} />
                   可更新至 {info.latestVersionNumber ?? "新版本"}
                 </span>
-                <span className="text-white/28">
-                  当前 {info.currentVersionNumber ?? pack.versionNumber} · 存档与自定义文件将保留
+                <span className="meta">
+                  当前 {info.currentVersionNumber ?? pack.versionNumber}
+                  ，存档与自定义文件将保留
                 </span>
               </>
             ) : info ? (
               <>
-                <span className="flex items-center gap-1.5 rounded-full border border-[#c5ff91]/14 bg-[#a8f57a]/8 px-2.5 py-1 font-semibold text-[#d2ffa2]">
-                  <BadgeCheck size={10} />
+                <span className="badge badge-success">
+                  <BadgeCheck size={12} />
                   已是最新
                 </span>
-                <span className="text-white/28">
+                <span className="meta">
                   已检查 Modrinth 发布版本
                 </span>
               </>
             ) : (
-              <span className="flex items-center gap-1.5 rounded-full border border-white/8 bg-white/[0.03] px-2.5 py-1 text-white/42">
-                <Info size={10} />
+              <span className="badge">
+                <Info size={12} />
                 {updateChecking ? "正在检查更新…" : "尚未检查更新"}
               </span>
             )}
@@ -239,7 +237,7 @@ function InstalledModpackRow({
             type="button"
             onClick={onOpen}
             disabled={selecting || exportBusy}
-            className="flex h-10 items-center gap-1.5 rounded-[13px] border border-white/9 bg-white/[0.035] px-3.5 text-[9px] font-semibold text-white/62 transition hover:border-white/16 hover:bg-white/[0.075] hover:text-white disabled:cursor-wait disabled:opacity-45"
+            className="button"
           >
             {selecting ? (
               <LoaderCircle size={13} className="animate-spin" />
@@ -260,7 +258,7 @@ function InstalledModpackRow({
                     ? "实例正在运行 Minecraft，停止游戏后才能更新"
                     : `更新至 ${info.latestVersionNumber ?? "最新版本"}`
                 }
-                className="flex h-10 items-center gap-1.5 rounded-[13px] bg-[#b8ff80] px-3.5 text-[9px] font-bold text-[#0a1b13] shadow-[0_10px_24px_rgba(150,240,110,.14)] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:translate-y-0"
+                className="button button-primary"
               >
                 {isRunning ? (
                   <ShieldAlert size={13} />
@@ -274,7 +272,7 @@ function InstalledModpackRow({
                 type="button"
                 onClick={onRetryCheck}
                 disabled={updateChecking}
-                className="flex h-10 items-center gap-1.5 rounded-[13px] border border-white/9 bg-white/[0.035] px-3.5 text-[9px] font-semibold text-white/58 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-45"
+                className="button"
               >
                 <RefreshCw
                   size={13}
@@ -283,7 +281,7 @@ function InstalledModpackRow({
                 重试检查
               </button>
             ) : info && !info.updateAvailable ? (
-              <span className="flex h-10 items-center gap-1.5 rounded-[13px] border border-[#c5ff91]/12 bg-[#a8f57a]/[0.045] px-3.5 text-[9px] font-semibold text-[#d2ffa2]/72">
+              <span className="button text-success">
                 <Check size={13} />
                 已是最新
               </span>
@@ -292,7 +290,7 @@ function InstalledModpackRow({
                 type="button"
                 onClick={onRetryCheck}
                 disabled={updateChecking}
-                className="flex h-10 items-center gap-1.5 rounded-[13px] border border-white/9 bg-white/[0.035] px-3.5 text-[9px] font-semibold text-white/58 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-45"
+                className="button"
               >
                 {updateChecking ? (
                   <LoaderCircle size={13} className="animate-spin" />
@@ -308,7 +306,7 @@ function InstalledModpackRow({
             onClick={onExport}
             disabled={actionsDisabled || exportBusy}
             title="导出为 Modrinth .mrpack"
-            className="flex h-10 items-center gap-1.5 rounded-[13px] border border-white/9 bg-white/[0.035] px-3.5 text-[9px] font-semibold text-white/62 transition hover:border-[#c5ff91]/18 hover:bg-[#a8f57a]/8 hover:text-[#d8ffab] disabled:cursor-wait disabled:opacity-45"
+            className="button"
           >
             {exportBusy ? (
               <LoaderCircle size={13} className="animate-spin" />
@@ -324,38 +322,38 @@ function InstalledModpackRow({
         <div
           role="status"
           aria-live="polite"
-          className="mt-3 rounded-[14px] border border-white/[0.07] bg-black/18 px-3.5 py-3"
+          className="mt-3 rounded-[var(--radius-medium)] border border-border bg-sunken px-3.5 py-3"
         >
-          <div className="flex items-center gap-2.5 text-[9px] text-white/58">
+          <div className="flex items-center gap-2.5 text-[13px] text-secondary">
             {exportProgress?.error ? (
               <AlertTriangle
                 size={13}
-                className="shrink-0 text-[#ffb0a5]"
+                className="shrink-0 text-danger"
               />
             ) : (
               <LoaderCircle
                 size={13}
-                className="shrink-0 animate-spin text-[#c9ff99]"
+                className="shrink-0 animate-spin text-secondary"
               />
             )}
             <span className="min-w-0 flex-1 truncate">
               {exportProgress?.message ?? "正在打包整合包清单、Mod 与 overrides…"}
             </span>
-            <span className="font-display text-[8px] text-white/38">
+            <span className="font-code text-[12px] text-tertiary">
               {Math.round(exportPercent)}%
             </span>
             <button
               type="button"
               onClick={onCancelExport}
               disabled={cancellingExport}
-              className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[8px] font-semibold text-white/52 transition hover:bg-white/[0.08] hover:text-white disabled:cursor-wait disabled:opacity-45"
+              className="button"
             >
               {cancellingExport ? "正在取消…" : "取消导出"}
             </button>
           </div>
-          <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/[0.07]">
+          <div className="progress mt-2">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-[#7fdc83] via-[#b7ff7f] to-[#d9ff9e] transition-all duration-300"
+              className="progress-bar"
               style={{ width: `${exportPercent}%` }}
             />
           </div>
@@ -784,59 +782,55 @@ export function ModpacksView({
       : null;
 
   return (
-    <section className="view-scroll relative z-20 h-full overflow-y-auto px-10 pt-8 pb-36 2xl:px-12 2xl:pt-10">
+    <section className="page-scroll h-full overflow-y-auto px-7 pt-7 pb-10 xl:px-8 xl:pt-8">
       <InnerHeader
-        eyebrow="MODPACK LIBRARY / MODRINTH"
-        title="一整套世界，一次就位。"
-        description="浏览 Modrinth 整合包，检查版本与加载器兼容性，在独立实例中安全安装。也可以导入本地 .mrpack、检查更新并导出备份；支持 Vanilla、Fabric、Quilt 与 Forge。"
+        title="整合包"
+        description="浏览 Modrinth、导入本地 .mrpack，并管理已安装整合包。支持 Vanilla、Fabric、Quilt 与 Forge。"
         action={
           <button
             type="button"
             onClick={() => void handleImportPick()}
             disabled={importingInspect}
-            className="flex h-11 items-center gap-2 rounded-[15px] border border-white/12 bg-[#b5ff7f]/10 px-4 text-[11px] font-semibold text-[#ddffbc] backdrop-blur-xl transition hover:border-[#c8ff9c]/28 hover:bg-[#b5ff7f]/16 hover:text-white disabled:cursor-wait disabled:opacity-55"
+            className="button button-large"
           >
             {importingInspect ? (
               <LoaderCircle size={15} className="animate-spin" />
             ) : (
-              <FileUp size={15} strokeWidth={2} />
+              <FileUp size={15} strokeWidth={1.8} />
             )}
             {importingInspect ? "正在检查…" : "导入 .mrpack"}
           </button>
         }
       />
 
-      <div className="view-enter mt-7 flex flex-wrap items-center justify-between gap-4 rounded-[21px] border border-white/[0.075] bg-[#07120f]/58 px-4 py-3 shadow-[0_18px_50px_rgba(0,0,0,.2)] backdrop-blur-2xl">
+      <div className="view-enter card mt-6 flex flex-wrap items-center justify-between gap-4 px-4 py-3">
         <div className="flex flex-wrap items-center gap-3">
-          <span className="flex items-center gap-1.5 rounded-full border border-[#c5ff91]/16 bg-[#a8f57a]/8 px-3 py-1.5 text-[9px] font-semibold text-[#d5ffa8]">
+          <span className="badge">
             <PackageOpen size={12} />
             支持 Fabric / Quilt / Forge
           </span>
           {tab === "browse" ? (
-            <span className="text-[9px] text-white/32">
-              安装自动创建独立实例 · NeoForge 会被明确标记并阻止
+            <span className="meta">
+              安装到独立实例 · NeoForge 暂不支持
             </span>
           ) : (
-            <span className="text-[9px] text-white/32">
-              已安装 {installed.length} 个整合包 · 更新保留存档与自定义文件
+            <span className="meta">
+              已安装 {installed.length} 个 · 更新保留存档与自定义文件
             </span>
           )}
         </div>
         <div
           role="tablist"
           aria-label="整合包页面"
-          className="flex items-center gap-2 rounded-[15px] border border-white/[0.075] bg-black/18 p-1"
+          className="segmented"
         >
           <button
             type="button"
             role="tab"
             aria-selected={tab === "browse"}
+            data-active={tab === "browse" || undefined}
             onClick={() => changeTab("browse")}
-            className={`flex h-8 items-center gap-1.5 rounded-[11px] px-3.5 text-[9px] font-semibold transition ${
-              tab === "browse"
-                ? "bg-[#b8ff80] text-[#0a1b13]"
-                : "text-white/48 hover:text-white/80"
-            }`}
+            className="segmented-item flex items-center gap-1.5"
           >
             <Search size={12} />
             浏览 Modrinth
@@ -845,22 +839,13 @@ export function ModpacksView({
             type="button"
             role="tab"
             aria-selected={tab === "installed"}
+            data-active={tab === "installed" || undefined}
             onClick={() => changeTab("installed")}
-            className={`flex h-8 items-center gap-1.5 rounded-[11px] px-3.5 text-[9px] font-semibold transition ${
-              tab === "installed"
-                ? "bg-[#b8ff80] text-[#0a1b13]"
-                : "text-white/48 hover:text-white/80"
-            }`}
+            className="segmented-item flex items-center gap-1.5"
           >
             <Archive size={12} />
             已安装
-            <span
-              className={`rounded-full px-1.5 py-0.5 text-[7px] ${
-                tab === "installed"
-                  ? "bg-[#0a1b13]/12"
-                  : "bg-white/[0.055]"
-              }`}
-            >
+            <span className="font-code text-secondary">
               {installed.length}
             </span>
           </button>
@@ -871,27 +856,28 @@ export function ModpacksView({
         <div className="view-enter mt-4">
           <form
             onSubmit={(event) => void handleSearchSubmit(event)}
-            className="flex items-center gap-2.5"
+            className="flex items-center gap-2"
           >
             <div className="relative min-w-0 flex-1">
               <Search
                 size={16}
-                className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-white/34"
+                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-tertiary"
               />
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 aria-label="搜索 Modrinth 整合包"
-                placeholder="搜索 Modrinth 整合包 — 例如 Fabulously Optimized、Simply Optimized…"
+                placeholder="搜索 Modrinth 整合包"
                 autoComplete="off"
                 spellCheck={false}
-                className="h-12 w-full rounded-[16px] border border-white/10 bg-[#06100d]/68 pr-4 pl-10 text-[11px] font-medium text-white outline-none backdrop-blur-xl transition placeholder:text-white/24 focus:border-[#b8ff80]/32 focus:bg-[#06100d]/82"
+                className="input h-10"
+                style={{ paddingLeft: 36 }}
               />
             </div>
             <button
               type="submit"
               disabled={searchLoading}
-              className="flex h-12 shrink-0 items-center gap-2 rounded-[16px] bg-[#b8ff80] px-5 text-[10px] font-bold text-[#0a1b13] transition hover:-translate-y-0.5 hover:bg-[#c9ff98] disabled:cursor-wait disabled:opacity-60"
+              className="button button-primary button-large shrink-0"
             >
               {searchLoading ? (
                 <LoaderCircle size={14} className="animate-spin" />
@@ -912,17 +898,17 @@ export function ModpacksView({
                 (!query && loaderFilter === "all" && !gameVersionFilter)
               }
               aria-label="清空搜索与筛选"
-              className="grid h-12 w-12 shrink-0 place-items-center rounded-[16px] border border-white/9 bg-white/[0.035] text-white/42 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-25"
+              className="icon-button size-10"
             >
               <X size={15} />
             </button>
           </form>
 
-          <div className="mt-3 flex flex-wrap items-center gap-2.5">
+          <div className="mt-3 flex flex-wrap items-center gap-2">
             <div
               role="group"
               aria-label="按加载器筛选"
-              className="flex items-center gap-1 rounded-[13px] border border-white/9 bg-black/20 p-1 backdrop-blur-xl"
+              className="segmented"
             >
               {loaderFilters.map((item) => (
                 <button
@@ -930,18 +916,14 @@ export function ModpacksView({
                   type="button"
                   aria-pressed={loaderFilter === item.id}
                   onClick={() => setLoaderFilter(item.id)}
-                  className={`rounded-[10px] px-3 py-1.5 text-[9px] font-semibold transition ${
-                    loaderFilter === item.id
-                      ? "bg-[#a8f57a]/12 text-[#d4ffa7] shadow-[inset_0_0_0_1px_rgba(190,255,140,.15)]"
-                      : "text-white/42 hover:bg-white/[0.045] hover:text-white/78"
-                  }`}
+                  className="segmented-item"
                 >
                   {item.label}
                 </button>
               ))}
             </div>
-            <label className="flex h-9 items-center gap-2 rounded-[13px] border border-white/9 bg-black/20 px-3 backdrop-blur-xl transition focus-within:border-[#b8ff80]/32">
-              <span className="shrink-0 text-[8px] font-semibold tracking-[0.06em] text-white/34">
+            <label className="flex h-[38px] items-center gap-2 rounded-[var(--radius-small)] border border-border bg-surface px-3 transition focus-within:border-primary">
+              <span className="shrink-0 text-[12px] font-medium text-secondary">
                 MC 版本
               </span>
               <input
@@ -951,20 +933,20 @@ export function ModpacksView({
                 placeholder="全部"
                 autoComplete="off"
                 spellCheck={false}
-                className="w-[74px] bg-transparent text-[9px] font-medium text-white outline-none placeholder:text-white/24"
+                className="font-code w-[74px] bg-transparent text-[13px] text-primary outline-none placeholder:text-tertiary"
               />
               {gameVersionFilter && (
                 <button
                   type="button"
                   aria-label="清空 Minecraft 版本筛选"
                   onClick={() => setGameVersionFilter("")}
-                  className="text-white/34 transition hover:text-white"
+                  className="grid place-items-center text-tertiary hover:text-primary"
                 >
                   <X size={11} />
                 </button>
               )}
             </label>
-            <span className="ml-auto flex items-center gap-2 text-[9px] text-white/34">
+            <span className="meta ml-auto flex items-center gap-2">
               {query.trim() ? (
                 <span>
                   「{query.trim()}」共 {totalHits} 个结果
@@ -976,7 +958,7 @@ export function ModpacksView({
                 type="button"
                 onClick={() => void performSearch(0, false)}
                 disabled={searchLoading}
-                className="flex items-center gap-1.5 text-[9px] font-medium text-white/40 transition hover:text-[#d4ffa7] disabled:opacity-35"
+                className="button button-ghost min-h-8 px-2"
               >
                 <RefreshCw
                   size={11}
@@ -990,7 +972,7 @@ export function ModpacksView({
           {searchError ? (
             <div
               role="alert"
-              className="mt-4 flex flex-wrap items-center justify-between gap-4 rounded-[20px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 p-4 text-[10px] leading-5 text-[#ffc0b6]"
+              className="mt-4 flex flex-wrap items-center justify-between gap-4 rounded-[var(--radius-medium)] border border-danger bg-surface p-4 text-[13px] leading-5 text-danger"
             >
               <span className="flex items-start gap-3">
                 <AlertTriangle size={16} className="mt-0.5 shrink-0" />
@@ -1004,41 +986,40 @@ export function ModpacksView({
               <button
                 type="button"
                 onClick={() => void performSearch(0, false)}
-                className="flex h-9 items-center gap-1.5 rounded-[12px] border border-white/10 bg-white/[0.05] px-3.5 text-[9px] font-semibold text-white/70 transition hover:bg-white/10 hover:text-white"
+                className="button"
               >
                 <RefreshCw size={12} />
                 重试
               </button>
             </div>
           ) : searchLoading && hits.length === 0 ? (
-            <div className="mt-4 grid grid-cols-2 gap-3.5">
+            <div className="mt-4 grid grid-cols-2 gap-3">
               {Array.from({ length: 6 }).map((_, index) => (
                 <div
                   key={index}
-                  className="flex h-[154px] animate-pulse items-start gap-4 rounded-[21px] border border-white/[0.06] bg-[#07120f]/48 p-4"
+                  className="card flex h-[154px] animate-pulse items-start gap-4 p-4"
                 >
-                  <span className="size-[68px] shrink-0 rounded-[19px] bg-white/[0.055]" />
-                  <span className="flex-1 space-y-2.5">
-                    <span className="block h-3 w-1/2 rounded bg-white/[0.07]" />
-                    <span className="block h-2 w-full rounded bg-white/[0.04]" />
-                    <span className="block h-2 w-3/4 rounded bg-white/[0.04]" />
-                    <span className="block h-2 w-2/5 rounded bg-white/[0.04]" />
+                  <span className="size-14 shrink-0 rounded-[var(--radius-medium)] bg-sunken" />
+                  <span className="flex-1 space-y-3">
+                    <span className="block h-3 w-1/2 rounded-[var(--radius-small)] bg-sunken" />
+                    <span className="block h-2 w-full rounded-[var(--radius-small)] bg-sunken" />
+                    <span className="block h-2 w-3/4 rounded-[var(--radius-small)] bg-sunken" />
+                    <span className="block h-2 w-2/5 rounded-[var(--radius-small)] bg-sunken" />
                   </span>
                 </div>
               ))}
             </div>
           ) : hits.length === 0 ? (
-            <div className="mt-4 flex min-h-[270px] flex-col items-center justify-center rounded-[24px] border border-dashed border-white/11 bg-[#07120f]/40 px-8 text-center">
-              <span className="grid size-14 place-items-center rounded-[19px] border border-white/8 bg-white/[0.035] text-white/30">
+            <div className="empty-state mt-4 border-t border-border">
+              <span className="empty-state-icon">
                 <PackageOpen size={23} />
               </span>
-              <strong className="mt-3 text-[14px] font-semibold text-white/72">
-                没有找到匹配的整合包
-              </strong>
-              <span className="mt-1 max-w-[420px] text-[9px] leading-5 text-white/34">
-                尝试其他关键词或切换加载器筛选；当前启动器支持 Vanilla /
-                Fabric / Quilt / Forge 整合包。
-              </span>
+              <h2 className="mt-4 text-[18px] font-semibold text-primary">
+                没有匹配的整合包
+              </h2>
+              <p className="subtitle mt-2 max-w-[420px]">
+                调整关键词、加载器或 Minecraft 版本筛选。
+              </p>
               {(query || loaderFilter !== "all" || gameVersionFilter) && (
                 <button
                   type="button"
@@ -1047,15 +1028,15 @@ export function ModpacksView({
                     setLoaderFilter("all");
                     setGameVersionFilter("");
                   }}
-                  className="mt-4 rounded-[12px] border border-white/10 bg-white/[0.05] px-3.5 py-2 text-[9px] font-semibold text-white/68 transition hover:bg-white/[0.09] hover:text-white"
+                  className="button mt-4"
                 >
-                  重置搜索与筛选
+                  清除筛选
                 </button>
               )}
             </div>
           ) : (
             <>
-              <div className="mt-4 grid grid-cols-2 gap-3.5">
+              <div className="mt-4 grid grid-cols-2 gap-3">
                 {hits.map((hit, index) => {
                   const installedMatch = installedProjectIds.has(
                     hit.projectId,
@@ -1069,7 +1050,7 @@ export function ModpacksView({
                         setOperationProgress(null);
                         setDetailProjectId(hit.projectId);
                       }}
-                      className="view-card-enter group relative flex min-h-[154px] items-start gap-4 rounded-[21px] border border-white/9 bg-[#07120f]/60 p-4 text-left shadow-[0_18px_50px_rgba(0,0,0,.22)] backdrop-blur-2xl transition duration-300 hover:-translate-y-0.5 hover:border-[#c5ff91]/22 hover:bg-[#07120f]/78"
+                      className="card view-card-enter group relative flex min-h-[154px] items-start gap-4 p-4 text-left transition hover:border-[var(--border-strong)]"
                       style={{
                         animationDelay: `${Math.min(index, 8) * 35}ms`,
                       }}
@@ -1077,57 +1058,52 @@ export function ModpacksView({
                       <ModpackIcon
                         source={hit.iconUrl}
                         alt={hit.title}
-                        className="size-[68px] rounded-[19px] border border-white/11"
+                        className="size-14 rounded-[var(--radius-medium)] border border-border"
                       />
                       <span className="min-w-0 flex-1">
                         <span className="flex items-start justify-between gap-2">
                           <span className="min-w-0">
-                            <strong className="block truncate text-[14px] font-semibold tracking-[-0.015em] text-white/92">
+                            <strong className="block truncate text-[14px] font-semibold text-primary">
                               {hit.title}
                             </strong>
-                            <span className="mt-0.5 block truncate text-[8px] text-white/32">
-                              by {hit.author} · {hit.slug}
+                            <span className="meta mt-0.5 block truncate">
+                              作者 {hit.author} · {hit.slug}
                             </span>
                           </span>
                           {installedMatch ? (
-                            <span className="flex shrink-0 items-center gap-1 rounded-full border border-[#c5ff91]/14 bg-[#a8f57a]/8 px-2 py-0.5 text-[7px] font-semibold text-[#d3ffa3]">
-                              <Check size={9} />
+                            <span className="badge badge-success shrink-0">
+                              <Check size={11} />
                               已安装
                             </span>
                           ) : !supported ? (
-                            <span className="flex shrink-0 items-center gap-1 rounded-full border border-[#ffd08d]/16 bg-[#ffd08d]/8 px-2 py-0.5 text-[7px] font-semibold text-[#ffe0aa]">
-                              <ShieldAlert size={9} />
+                            <span className="badge badge-warning shrink-0">
+                              <ShieldAlert size={11} />
                               暂不支持
                             </span>
                           ) : (
-                            <span className="grid size-7 shrink-0 place-items-center rounded-full border border-white/8 text-white/26 transition group-hover:border-[#c5ff91]/22 group-hover:text-[#d3ffa3]">
-                              <ExternalLink size={11} />
+                            <span className="grid size-7 shrink-0 place-items-center rounded-[var(--radius-small)] border border-border text-tertiary transition group-hover:border-[var(--border-strong)] group-hover:text-primary">
+                              <ExternalLink size={13} />
                             </span>
                           )}
                         </span>
-                        <span className="mt-2 line-clamp-2 text-[9px] leading-[1.65] text-white/44">
+                        <span className="subtitle mt-2 line-clamp-2">
                           {hit.description}
                         </span>
-                        <span className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[8px] text-white/30">
-                          <span className="flex items-center gap-1 text-white/44">
-                            <Download size={10} />
+                        <span className="meta mt-2.5 flex flex-wrap items-center gap-1.5">
+                          <span className="flex items-center gap-1 text-secondary">
+                            <Download size={12} />
                             {formatCount(hit.downloads)}
                           </span>
-                          <span className="size-0.5 rounded-full bg-white/20" />
                           <span className="flex flex-wrap gap-1">
                             <LoaderBadges loaders={hit.loaders} />
                           </span>
                           {hit.gameVersions.length > 0 && (
-                            <>
-                              <span className="size-0.5 rounded-full bg-white/20" />
-                              <span className="truncate text-[#d2ffa2]/58">
-                                MC{" "}
-                                {hit.gameVersions.slice(0, 2).join(" / ")}
-                                {hit.gameVersions.length > 2
-                                  ? ` +${hit.gameVersions.length - 2}`
-                                  : ""}
-                              </span>
-                            </>
+                            <span className="truncate text-secondary">
+                              MC {hit.gameVersions.slice(0, 2).join(" / ")}
+                              {hit.gameVersions.length > 2
+                                ? ` +${hit.gameVersions.length - 2}`
+                                : ""}
+                            </span>
                           )}
                         </span>
                       </span>
@@ -1141,7 +1117,7 @@ export function ModpacksView({
                     type="button"
                     onClick={() => void performSearch(hits.length, true)}
                     disabled={loadingMore}
-                    className="flex h-10 items-center gap-2 rounded-[14px] border border-white/10 bg-white/[0.035] px-5 text-[9px] font-semibold text-white/58 transition hover:bg-white/[0.075] hover:text-white disabled:cursor-wait disabled:opacity-50"
+                    className="button"
                   >
                     {loadingMore ? (
                       <LoaderCircle size={13} className="animate-spin" />
@@ -1161,12 +1137,9 @@ export function ModpacksView({
         <div className="view-enter mt-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <span className="text-[9px] font-bold tracking-[0.15em] text-[#c8fb98]/64">
-                MANAGED MODPACKS / LOCAL INSTANCES
-              </span>
-              <p className="mt-1 text-[10px] text-white/38">
-                由整合包管理的独立实例 · 更新保留存档，自定义冲突会先备份 ·{" "}
-                {installed.length} 个
+              <h2 className="section-title">已安装整合包</h2>
+              <p className="meta mt-1">
+                共 {installed.length} 个 · 更新会备份冲突的自定义文件
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -1174,7 +1147,7 @@ export function ModpacksView({
                 type="button"
                 onClick={() => void refreshInstalled(false)}
                 disabled={installedLoading}
-                className="flex h-9 items-center gap-1.5 rounded-[12px] border border-white/9 bg-white/[0.035] px-3.5 text-[9px] font-semibold text-white/48 transition hover:bg-white/[0.075] hover:text-white disabled:opacity-40"
+                className="button"
               >
                 <RefreshCw
                   size={12}
@@ -1186,7 +1159,7 @@ export function ModpacksView({
                 type="button"
                 onClick={() => void refreshUpdates()}
                 disabled={updateChecking || installed.length === 0}
-                className="flex h-9 items-center gap-1.5 rounded-[12px] border border-[#c5ff91]/14 bg-[#a8f57a]/[0.065] px-3.5 text-[9px] font-semibold text-[#d2ffa2]/82 transition hover:bg-[#a8f57a]/12 hover:text-white disabled:cursor-wait disabled:opacity-40"
+                className="button"
               >
                 {updateChecking ? (
                   <LoaderCircle size={12} className="animate-spin" />
@@ -1201,7 +1174,7 @@ export function ModpacksView({
           {installedError && (
             <div
               role="alert"
-              className="mt-3 flex items-start gap-2 rounded-[14px] border border-[#ff9585]/18 bg-[#ff7d6c]/8 px-3.5 py-2.5 text-[9px] leading-4 text-[#ffc0b6]"
+              className="mt-3 flex items-start gap-2 rounded-[var(--radius-medium)] border border-danger bg-surface px-3.5 py-2.5 text-[13px] leading-5 text-danger"
             >
               <AlertTriangle size={13} className="mt-0.5 shrink-0" />
               <span className="min-w-0 break-words">{installedError}</span>
@@ -1211,7 +1184,7 @@ export function ModpacksView({
           {updatesError && (
             <div
               role="alert"
-              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[#ffd08d]/18 bg-[#ffd08d]/8 px-3.5 py-2.5 text-[9px] leading-4 text-[#ffe0aa]"
+              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-medium)] border border-warning bg-surface px-3.5 py-2.5 text-[13px] leading-5 text-warning"
             >
               <span className="flex min-w-0 items-start gap-2">
                 <AlertTriangle size={13} className="mt-0.5 shrink-0" />
@@ -1223,7 +1196,7 @@ export function ModpacksView({
                 type="button"
                 onClick={() => void refreshUpdates()}
                 disabled={updateChecking}
-                className="flex shrink-0 items-center gap-1.5 rounded-[10px] border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-[8px] font-semibold text-white/70 transition hover:bg-white/10 hover:text-white disabled:opacity-40"
+                className="button shrink-0"
               >
                 <RefreshCw size={10} />
                 重试
@@ -1236,35 +1209,33 @@ export function ModpacksView({
               {Array.from({ length: 3 }).map((_, index) => (
                 <div
                   key={index}
-                  className="flex h-[132px] animate-pulse items-center gap-4 rounded-[23px] border border-white/[0.06] bg-[#07120f]/48 p-4"
+                  className="card flex h-[132px] animate-pulse items-center gap-4 p-4"
                 >
-                  <span className="size-[68px] shrink-0 rounded-[20px] bg-white/[0.055]" />
-                  <span className="flex-1 space-y-2.5">
-                    <span className="block h-3 w-1/3 rounded bg-white/[0.07]" />
-                    <span className="block h-2 w-2/3 rounded bg-white/[0.04]" />
-                    <span className="block h-2 w-1/2 rounded bg-white/[0.04]" />
+                  <span className="size-14 shrink-0 rounded-[var(--radius-medium)] bg-sunken" />
+                  <span className="flex-1 space-y-3">
+                    <span className="block h-3 w-1/3 rounded-[var(--radius-small)] bg-sunken" />
+                    <span className="block h-2 w-2/3 rounded-[var(--radius-small)] bg-sunken" />
+                    <span className="block h-2 w-1/2 rounded-[var(--radius-small)] bg-sunken" />
                   </span>
                 </div>
               ))}
             </div>
           ) : installed.length === 0 ? (
-            <div className="mt-4 flex min-h-[320px] flex-col items-center justify-center rounded-[26px] border border-dashed border-white/12 bg-[#07120f]/42 px-8 text-center backdrop-blur-xl">
-              <span className="grid size-16 place-items-center rounded-[22px] border border-[#b8ff80]/14 bg-[#b8ff80]/7 text-[#cfff9e]">
+            <div className="empty-state mt-4 border-t border-border">
+              <span className="empty-state-icon">
                 <PackageOpen size={26} strokeWidth={1.6} />
               </span>
-              <h3 className="mt-4 text-[19px] font-semibold tracking-[-0.025em] text-white/86">
+              <h3 className="mt-4 text-[19px] font-semibold text-primary">
                 还没有整合包实例
               </h3>
-              <p className="mt-2 max-w-[420px] text-[10px] leading-5 text-white/40">
-                从 Modrinth 安装一个兼容 Vanilla、Fabric、Quilt 或 Forge
-                的整合包，或导入本地 .mrpack。LUMEN
-                会为它创建独立实例，并在更新前保护存档与自定义文件。
+              <p className="subtitle mt-2 max-w-[420px]">
+                从 Modrinth 安装兼容的整合包，或导入本地 .mrpack。每个整合包会创建独立实例。
               </p>
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={() => changeTab("browse")}
-                  className="flex h-10 items-center gap-2 rounded-[14px] bg-[#b8ff80] px-4 text-[10px] font-bold text-[#0a1b13] transition hover:bg-[#c9ff98]"
+                  className="button button-primary"
                 >
                   <Search size={13} />
                   浏览 Modrinth
@@ -1273,7 +1244,7 @@ export function ModpacksView({
                   type="button"
                   onClick={() => void handleImportPick()}
                   disabled={importingInspect}
-                  className="flex h-10 items-center gap-2 rounded-[14px] border border-white/10 bg-white/[0.04] px-4 text-[10px] font-semibold text-white/64 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-45"
+                  className="button"
                 >
                   {importingInspect ? (
                     <LoaderCircle size={13} className="animate-spin" />
@@ -1310,16 +1281,6 @@ export function ModpacksView({
                   onOpen={() => void handleOpenInstance(pack)}
                 />
               ))}
-              <div className="flex items-center justify-between gap-4 rounded-[18px] border border-white/[0.065] bg-black/14 px-4 py-3 text-[8px] text-white/32">
-                <span className="flex items-center gap-2">
-                  <HardDrive size={12} />
-                  整合包文件、实例配置与备份均保存在本机
-                </span>
-                <span className="flex items-center gap-2">
-                  <Sparkles size={11} className="text-[#cfff9e]/70" />
-                  更新会先写入暂存与备份，再提交受管文件
-                </span>
-              </div>
             </div>
           )}
         </div>
