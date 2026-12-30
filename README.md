@@ -2,9 +2,9 @@
 
 LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、Rust、React、TypeScript 与 Tailwind CSS 构建。界面采用中性色设计体系和 Windows 系统字体，提供实例、Mods、整合包、下载与设置五个主页面。
 
-当前源码以 **1.2.0** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补齐 Java 25 安装入口，并接入带签名校验的 Tauri 自动更新链路。v1.2.0 起，使用 NSIS 安装版的可信用户会在后续版本发布时收到更新提示并可从设置页安装；v1.1.0 及更早版本没有更新器，需要手动安装一次 v1.2.0。历史 0.10.0、1.0.0 与 1.1.0 发行包继续作为不可变交付保留。
+当前源码以 **1.3.0** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.3.0 新增自动内存 Resolver、Minecraft 原生 JVM 参数所有权与统一只读预览：新实例默认按可用物理内存自动分配，Mod 数量只提供负荷提示，实际启动前重新采样并执行压力校验；旧实例已保存的手动值原样保留。历史 0.10.0、1.0.0、1.1.0 与 1.2.0 发行包继续作为不可变交付保留。
 
-`v1.2.0` 发布后的当前工作区继续接入了自动内存预算、版本原生 JVM 参数所有权和统一内存预览；这些修改尚未提交或形成新的发行包。
+v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补齐 Java 25 安装入口，并接入带签名校验的 Tauri 自动更新链路；从 v1.2.0 起，使用 NSIS 安装版的可信用户会在后续版本发布时收到更新提示并可从设置页安装，v1.1.0 及更早版本仍需手动安装一次兼容更新器的版本。
 
 ## 五个主页面
 
@@ -80,7 +80,7 @@ LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、
 - 更新包必须通过内嵌公钥的 Tauri minisign 签名校验，`requireSignedVersion` 同时要求签名绑定的版本与清单一致，拒绝未签名、被替换或伪造降级的更新包。该签名与应用 EXE 的 Windows Authenticode 签名是两套独立机制。
 - 下载采用 15 分钟总超时并显示累计进度；安装会启动被动模式 NSIS 安装器并自动重启 LUMEN。启动中、运行中或游戏状态尚未从磁盘恢复时禁止安装，避免覆盖更新与游戏生命周期交叠。
 - v1.2.0 安装包及后续版本的更新私钥只保存在仓库外并使用用户级加密保护；仓库只包含公钥。丢失私钥或保护密码后无法再向既有用户签名发布后续更新，因此必须单独安全备份。
-- 当前尚未发布后续于 v1.2.0 的真实更新包，因此跨版本实际下载、安装和重启回归需要在首个 v1.2.x 后续版本发布时执行；单元测试与本地构建只能验证状态、超时和签名产物生成，不能替代该真实验收。
+- v1.3.0 是 v1.2.0 之后首个使用现有自动更新链路交付的版本；跨版本实际下载、安装与重启的验收结果单独记录在 `PROJECT_STATUS.md`，不以单元测试或本地构建结果替代真实验收。
 
 ## 技术架构
 
@@ -191,13 +191,14 @@ $env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
 
 脚本会定位 `signtool.exe`（也可用 `LUMEN_SIGNTOOL_PATH` 指定），使用 SHA-256 与 RFC 3161 时间戳（可用 `LUMEN_TIMESTAMP_URL` 覆盖）签名，并在打包前要求 `Get-AuthenticodeSignature` 返回 `Valid`。仅在明确制作本地未签名构建时才可传入 `-AllowUnsigned`；不得把该构建说成已签名公开 Release。`-DryRun` 不执行签名或构建。
 
-传入 `-IncludeInstaller` 时，脚本会先生成并校验主程序，使用 Tauri NSIS 封装单文件 Setup EXE，在 Authenticode 处理之后重新生成绑定应用版本的 updater `.sig`，并写出静态 `latest.json`、便携 ZIP 与联合校验文件。当前环境没有可信代码签名证书，因此 v1.2.0 的 EXE 与 Setup EXE 仍明确标记为 Windows Authenticode `NotSigned`；这不影响独立校验的 Tauri 更新包签名。
+传入 `-IncludeInstaller` 时，脚本会先生成并校验主程序，使用 Tauri NSIS 封装单文件 Setup EXE，在 Authenticode 处理之后重新生成绑定应用版本的 updater `.sig`，并写出静态 `latest.json`、便携 ZIP 与联合校验文件。当前环境没有可信代码签名证书，因此 v1.3.0 的 EXE 与 Setup EXE 仍明确标记为 Windows Authenticode `NotSigned`；这不影响独立校验的 Tauri 更新包签名。
 
 ## 发行与签名
 
-- v1.2.0 发行物为可直接下载运行的 `LUMEN-Launcher-1.2.0-Windows-x64-Setup.exe`、便携包 `LUMEN-Launcher-1.2.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup EXE 的 updater `.sig`。GitHub Release 同时保留版本化清单并上传同字节的 `latest.json`；程序固定从 `releases/latest/download/latest.json` 检查更新。
+- v1.3.0 发行物为可直接下载运行的 `LUMEN-Launcher-1.3.0-Windows-x64-Setup.exe`、便携包 `LUMEN-Launcher-1.3.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.3.0.txt`、`latest-1.3.0.json` 与 Setup EXE 的 updater `.sig`。GitHub Release 同时保留版本化清单并上传同字节的 `latest.json`；程序固定从 `releases/latest/download/latest.json` 检查更新。
+- v1.2.0 历史发行物保留为 `LUMEN-Launcher-1.2.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.2.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup EXE 的 updater `.sig`，不覆盖、不修改。
 - v1.1.0 Setup EXE 是 NSIS 单文件安装器，无需单独下载 WebView2Loader.dll；便携 ZIP 解压后需保持 `lumen-launcher.exe` 与 `WebView2Loader.dll` 同目录。
-- 当前仓库和环境没有受信任的 Windows 代码签名证书，v1.2.0 便携 EXE 与 Setup EXE 的 Authenticode 状态均为 `NotSigned`。Tauri updater 签名正常启用且拒绝未签名或版本不匹配的更新包，但不得把该版本描述为已通过 Authenticode 签名。
+- 当前仓库和环境没有受信任的 Windows 代码签名证书，v1.3.0 便携 EXE 与 Setup EXE 的 Authenticode 状态均为 `NotSigned`。Tauri updater 签名正常启用且拒绝未签名或版本不匹配的更新包，但不得把该版本描述为已通过 Authenticode 签名。
 - v1.1.0 历史发行物保留为 `LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.1.0-Windows-x64.zip`、便携目录与 `SHA256SUMS-1.1.0.txt`，不覆盖、不修改；其 Setup EXE 的 SHA-256 为 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`，便携 ZIP 的 SHA-256 为 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`。
 - v1.0.0 历史发行物保留为 `LUMEN-Launcher-1.0.0-Windows-x64/`、`LUMEN-Launcher-1.0.0-Windows-x64.zip` 与 `SHA256SUMS-1.0.0.txt`，不覆盖、不修改。
 - v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。
@@ -217,7 +218,7 @@ $env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
 - 真实 Microsoft 正版账号交互登录与受信任 Authenticode 签名仍需要外部凭据或证书及人工操作，自动化测试不能替代。
 - 不支持跨 Minecraft 版本或跨加载器原地迁移整合包，也不支持整合包自动备份的一键恢复界面。
 - 当前交付不包含资源包、Shader、世界存档或独立概览详情页；Mods、整合包、下载、账号、Java 与诊断能力分别位于现有页面和启动窗口。
-- 当前普通实例弹窗不提供新的手动内存滑条或 GC 预设选择器；已保存的旧手动内存值继续只读保留。带能力探测的 ZGC、分代 ZGC 与 G1 调优界面属于后续可选能力，不属于本轮交付。
+- 当前普通实例弹窗不提供新的手动内存滑条或 GC 预设选择器；已保存的旧手动内存值继续只读保留。带能力探测的 ZGC、分代 ZGC 与 G1 调优界面属于后续可选能力，不属于当前交付。
 - 不支持离线账号、自定义认证服务器、内置 Client Secret 或游戏内自动登录。
 - 不支持云端同步、跨设备迁移、实例通用导入、Beta/自定义更新通道、强制静默安装、更新回滚界面，或跨会话日志搜索与崩溃趋势图。
 - 下载页当前处理 Vanilla 安装任务，不提供全局暂停、历史任务队列或跨重启继续下载。

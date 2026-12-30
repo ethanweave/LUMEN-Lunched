@@ -2,9 +2,9 @@
 
 ## 当前基线
 
-- 产品基线版本：`1.2.0`。
-- 当前开发阶段：在 Phase 2 五页界面与 Phase 2.4A 可靠性修复基础上，v1.2.0 修正动态 Minecraft 版本列表与 Java 25 入口，并接入带签名校验、进度与显式安装确认的 Tauri 自动更新。v1.2.0 提供 Windows x64 Setup EXE、便携 ZIP、校验清单与静态更新清单；Windows Authenticode 仍未签名。GitHub Release 资产状态以仓库 Releases 为准。
-- `v1.2.0` 发布后的当前工作区继续实现了自动内存 Resolver、版本原生 JVM 参数治理与统一预览；这些修改未提交、未提升版本号、未生成或覆盖任何发行包。
+- 产品基线版本：`1.3.0`。
+- 当前开发阶段：在 Phase 2 五页界面、Phase 2.4A 可靠性修复与 v1.2.0 自动更新链路基础上，v1.3.0 接入自动内存 Resolver、Minecraft 原生 JVM 参数治理和统一只读预览。v1.3.0 提供 Windows x64 Setup EXE、便携 ZIP、校验清单与静态更新清单；Windows Authenticode 仍未签名。
+- `v1.2.0` 及其更早发行物保持为不可变历史交付；仓库外的同一把更新私钥继续用于 v1.3.0 的 Tauri 更新包签名。GitHub Release 资产状态以仓库 Releases 为准。
 - 当前界面包含实例、Mods、整合包、下载与设置五个主页面。
 - 当前源码没有新增 Mock 页面或演示实例；首次启动的实例库为空。
 - 既有 0.9.0、0.10.0、0.10.0-final 与 0.10.0-Phase2 发行包仅作为不可变历史交付，不应覆盖。
@@ -122,11 +122,11 @@
 - 更新检查设置 30 秒超时，下载安装设置 15 分钟总超时；下载期间显示分段累计字节和百分比。启动中、已运行或进程状态尚未从磁盘恢复时禁止安装，避免更新与应用游戏生命周期重叠。
 - 更新包使用仓库外保存的 Tauri 更新私钥签名，应用只内嵌公钥；`requireSignedVersion` 强制签名中的版本与清单一致，防止未签名包或旧包降级替换。私钥不写入仓库、日志或发行包。
 - 更新签名与应用 EXE 的 Windows Authenticode 签名相互独立；本机仍无受信任代码签名证书，因此 v1.2.0 的 EXE 与 Setup EXE 仍为 `NotSigned`，没有把 updater 签名描述为 Authenticode 签名。
-- v1.1.0 及更早版本没有更新器，无法通过该机制原地升级，必须先手动安装一次 v1.2.0；后续 v1.2.x/更高版本才会检查并安装更新。当前尚无晚于 v1.2.0 的真实版本，因此跨版本真实更新安装与重启验收要在首个后续版本发布时执行；现有自动化测试只验证客户端状态、超时参数和签名产物链路，不能替代该真实验收。
+- v1.1.0 及更早版本没有更新器，无法通过该机制原地升级，必须先手动安装一次 v1.2.0；v1.3.0 是 v1.2.0 之后首个真实后续更新包，跨版本下载、安装与重启验收单独记录在 v1.3.0 小节，不由单元测试或本地构建替代。
 - 构件验证：前端 `6` 个测试文件、`18` 个用例通过；Rust 全量目标测试 `156 passed / 0 failed / 10 ignored`；真实 Mojang 清单测试确认 `26.4.1` 可规划 `65` 个库与 `5404` 个资源；TypeScript、Vite、Clippy `-D warnings`、fmt、Tauri Release 构建均通过。
 - 发布脚本新增升级包签名、绑定版本的 `.sig`、静态 `latest.json` 与联合校验；许可证语料更新为 `303` 个 Rust 外部包、`9` 个前端生产依赖与 `205` 份去重正文。
 
-### v1.2.0 发布后的自动内存与 JVM 参数治理（未发布）
+### v1.3.0 自动内存与 JVM 参数治理
 
 - 新增 `src-tauri/src/memory.rs` 作为唯一 Resolver；Windows 通过 `GlobalMemoryStatusEx` 在预览和真正构造 JVM 参数前实时采样总内存与可用物理内存。预算先动态保留 `min(4096 MiB, max(1024 MiB, 可用内存 × 15%))`，再按前 8 GiB 的 80% 与超出部分的 20% 计算，按 256 MiB 取整并设 16 GiB 自动硬上限；安全预算不足 512 MiB 时返回明确错误。
 - Mod 数量只映射为 Vanilla、Light、Medium、Heavy、Very Heavy 负载建议；当自动预算低于建议区间时只增加警告，不会以建议下限突破系统安全预算。自动路径不生成 `-Xms`；手动实例值在启动前按当前可用物理内存再次检查。
@@ -135,10 +135,12 @@
 - 解析 Minecraft 原生 `-Xmx`、`-Xms`、`-XX:MaxHeapSize`、`-XX:InitialHeapSize`、`-XX:MaxRAMPercentage`、`-XX:InitialRAMPercentage`、`-XX:ErgoHeapSizeLimit`、`-XX:SoftMaxHeapSize` 与 `-XX:MaxRAM`。`MaxRAMPercentage` 以 JVM 可见总内存或显式 `MaxRAM` 为基准。安全范围内的单一硬上限与兼容初始堆参数得以保留，不重复注入 `-Xmx`；超预算、重复硬上限或实例手动覆盖时才移除竞争上限并注入唯一保护值。
 - 版本原生 GC 参数在自动模式下保留，不叠加 LUMEN 的 G1 开关；多个 GC 选择开关或 `@argfile` 会拒绝启动。无原生策略时只注入标准 `-XX:+UseG1GC`，不默认使用调优 G1 或 ZGC。ZGC/分代 ZGC 的版本回退规则仅在 Resolver 内部预留，当前界面不暴露高级预设。
 - 启动日志记录最终堆、来源、Mod 数量与 Resolver 警告。Java 探测继续要求 Windows x64；32 位 Runtime 会在启动前被拒绝，Resolver 的 1 GiB 防御上限不构成 32 位启动能力声明。
-- 新增自动化测试覆盖动态预算与低内存错误、Mod 数量只警告、手动压力检查、原生堆与 GC 保留、保护上限接管、重复硬上限、`MaxRAMPercentage` 基准、初始堆冲突、现代 Mojang 组合策略、`@argfile` 拒绝、Java 版本 GC 回退、新实例预览及前端低内存状态。完整验证结果见本轮交付记录；这些改动不属于已发布的 `v1.2.0`。
-- 本轮自动化与构建验证：Rust 全量目标测试执行 `188` 项，其中 `178 passed / 0 failed / 10 ignored`；文档测试 `0 passed / 0 failed`；前端 Vitest `6` 个文件、`22` 个用例全部通过；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`tsc --noEmit`、Vite Release 构建、`git diff --check` 与占位应用标识下的 `tauri build --no-bundle --ci` 均通过。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示；Tauri 构建只写入忽略的 `src-tauri/target` 并生成使用全零占位标识的本地测试 EXE，不生成或发布新安装包。
+- 新增自动化测试覆盖动态预算与低内存错误、Mod 数量只警告、手动压力检查、原生堆与 GC 保留、保护上限接管、重复硬上限、`MaxRAMPercentage` 基准、初始堆冲突、现代 Mojang 组合策略、`@argfile` 拒绝、Java 版本 GC 回退、新实例预览及前端低内存状态。
+- 自动化与构建验证：Rust 全量目标测试执行 `189` 项，其中 `178 passed / 0 failed / 11 ignored`；文档测试 `0 passed / 0 failed`；前端 Vitest `6` 个文件、`22` 个用例全部通过；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`tsc --noEmit`、Vite Release 构建、`git diff --check` 与占位应用标识下的 `tauri build --no-bundle --ci` 均通过。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
 - 真实桌面冒烟仅在隔离应用标识 `com.lumen.launcher.smoke.memory` 下进行：启动本地 Release EXE 并打开“新建实例”，确认快捷版本已显示 `26.4.1`、`26.4`、`26.3`、`26.2`；内存区域没有滑块，显示“自动”、当前系统已用/总内存与预计 Java 堆。异步预览实际返回 `4.8 GB` 和总计 `15.2 GB`，两次采样中的系统已用值分别为 `8.1 GB` 与 `7.9 GB`，并明确提示新实例预览尚未包含版本原生 JVM 参数。窗口正常关闭且 `lumen-launcher` 进程退出；正式 `%APPDATA%\com.lumen.launcher` 仍为 `4` 个文件且最新修改时间未变，隔离目录 `%APPDATA%\com.lumen.launcher.smoke.memory` 生成 `3` 个应用文件。该检查不代表真实 Minecraft 启动、Microsoft 正版账号登录或正式发行验收。
-- 本轮没有执行真实 Microsoft 正版账号交互登录、真实 Minecraft 启动或发行级 Authenticode 签名；这些历史外部验收不能外推到本次未发布改动。现有 `v1.2.0` 标签、GitHub Release 与 `outputs/` 发行物仍对应先前已发布提交，本次未移动标签、未提交、未推送、未覆盖发行资产。
+- 真实 Minecraft 验收在隔离 `APPDATA` 中完成：Vanilla 1.21.1 无 Mod 实例以 `4864 MB · Automatic` 启动，实际 Java 参数唯一堆上限为 `-Xmx4864M`、无 `-Xms`、单一 `-XX:+UseG1GC`，随后正常停止；Forge 1.21.1 + Entity Culling 实例以 `5120 MB · Automatic` 启动，实际参数同样唯一 `-Xmx5120M`、无 `-Xms`、单一 G1，并确认 Forge 与 Entity Culling 加载后正常停止。两项测试均使用 `RuntimeProbe` 测试身份，不代表 Microsoft 正版账号登录验收；正式 `%APPDATA%\com.lumen.launcher` 未被修改。
+- 真实回归暴露了恢复监控在终态可见后才移除临时 `@argfile` 的清理窗口；已将临时文件删除移到终态提交之前，相关恢复监控测试连续 `30` 次通过。
+- 尚未完成真实 Microsoft 正版账号交互登录与受信任 Authenticode 签名；v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
 
 ## 发行与签名状态
 
