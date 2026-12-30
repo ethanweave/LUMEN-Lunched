@@ -4491,6 +4491,9 @@ async fn monitor_process(
 
     finish_reader_task(stdout_task).await;
     finish_reader_task(stderr_task).await;
+    if let Some(path) = argfile_path {
+        let _ = fs::remove_file(path);
+    }
     finish_monitored_process(
         &shared,
         app.as_ref(),
@@ -4504,15 +4507,6 @@ async fn monitor_process(
         &secrets,
         &game_directory,
     );
-    let mut state = shared
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.stop_sender = None;
-    drop(state);
-    if let Some(path) = argfile_path {
-        let _ = fs::remove_file(path);
-    }
 }
 
 async fn finish_reader_task(task: Option<tokio::task::JoinHandle<()>>) {
