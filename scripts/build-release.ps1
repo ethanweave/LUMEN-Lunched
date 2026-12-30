@@ -134,7 +134,14 @@ function Sign-UpdaterArtifact {
     }
 
     if ($null -ne $privateKeyPath) {
-        & pnpm exec tauri signer sign --private-key-path $privateKeyPath --app-version $Version $Path
+        $privateKeyContent = [System.IO.File]::ReadAllText($privateKeyPath)
+        try {
+            $env:TAURI_SIGNING_PRIVATE_KEY = $privateKeyContent
+            & pnpm exec tauri signer sign --app-version $Version $Path
+        }
+        finally {
+            $env:TAURI_SIGNING_PRIVATE_KEY = $privateKey
+        }
     }
     else {
         & pnpm exec tauri signer sign --app-version $Version $Path
