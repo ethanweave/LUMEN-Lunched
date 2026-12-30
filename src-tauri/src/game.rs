@@ -5114,6 +5114,9 @@ mod tests {
             while Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                         let mut request = Vec::new();
                         let mut buffer = [0_u8; 1024];
                         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -5128,6 +5131,7 @@ mod tests {
                         );
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&body);
+                        let _ = stream.flush();
                         return;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
