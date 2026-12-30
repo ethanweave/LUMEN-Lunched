@@ -142,8 +142,10 @@
 - 真实桌面冒烟仅在隔离应用标识 `com.lumen.launcher.smoke.memory` 下进行：启动本地 Release EXE 并打开“新建实例”，确认快捷版本已显示 `26.4.1`、`26.4`、`26.3`、`26.2`；内存区域没有滑块，显示“自动”、当前系统已用/总内存与预计 Java 堆。异步预览实际返回 `4.8 GB` 和总计 `15.2 GB`，两次采样中的系统已用值分别为 `8.1 GB` 与 `7.9 GB`，并明确提示新实例预览尚未包含版本原生 JVM 参数。窗口正常关闭且 `lumen-launcher` 进程退出；正式 `%APPDATA%\com.lumen.launcher` 仍为 `4` 个文件且最新修改时间未变，隔离目录 `%APPDATA%\com.lumen.launcher.smoke.memory` 生成 `3` 个应用文件。该检查不代表真实 Minecraft 启动、Microsoft 正版账号登录或正式发行验收。
 - 真实 Minecraft 验收在隔离 `APPDATA` 中完成：Vanilla 1.21.1 无 Mod 实例以 `4864 MB · Automatic` 启动，实际 Java 参数唯一堆上限为 `-Xmx4864M`、无 `-Xms`、单一 `-XX:+UseG1GC`，随后正常停止；Forge 1.21.1 + Entity Culling 实例以 `5120 MB · Automatic` 启动，实际参数同样唯一 `-Xmx5120M`、无 `-Xms`、单一 G1，并确认 Forge 与 Entity Culling 加载后正常停止。两项测试均使用 `RuntimeProbe` 测试身份，不代表 Microsoft 正版账号登录验收；正式 `%APPDATA%\com.lumen.launcher` 未被修改。
 - 真实回归暴露了恢复监控在终态可见后才移除临时 `@argfile` 的清理窗口；已将临时文件删除移到终态提交之前，相关恢复监控测试连续 `30` 次通过。
+- 真实桌面完成了 `v1.2.0 → v1.3.0` 自动更新验收：将公开 `v1.2.0` 便携包复制到独立测试目录，并把卸载登记临时指向该目录，未改写原有 `C:\Lumen Launcher` 安装。测试版启动后识别 `v1.3.0`，设置页显示下载进度并从 GitHub Release 下载约 `6.3 MB` 的 Setup EXE；校验通过的更新包以 NSIS 被动模式安装，随后自动重启。更新后运行文件为 `34,131,456` 字节、版本 `1.3.0`、SHA-256 `1e0fb887f63b9571294d7e74c6bd71539ae6353d7eb78b6a4232ef508b9a57a`，与已发布 v1.3.0 主 EXE 一致；设置页显示“版本 1.3.0”和“当前已是最新版本”。
+- 自动更新验收关闭测试进程后，原有 `C:\Lumen Launcher` 的 3 个文件、原始 `%APPDATA%\com.lumen.launcher` 的 4 个文件、原始 `%LOCALAPPDATA%\com.lumen.launcher` 的 290 个文件均按路径、大小、修改时间与 SHA-256 逐项核对一致；两个快捷方式、卸载登记和产品登记也精确恢复，无 Lumen 进程残留。测试生成的隔离数据与更新后的测试副本保留在忽略目录 `work/update-ui-20261230-1723/`，不进入仓库交付。
+- v1.3.0 发布提交 `61dda50` 的 GitHub Actions Windows CI（run `52799694352`）已完成并成功；`verify-windows` 作业覆盖前端测试、TypeScript、Vite、fmt、Clippy 严格模式、Rust 测试、离线许可证生成、Tauri Release、发布脚本预演与空白检查。
 - 尚未完成真实 Microsoft 正版账号交互登录与受信任 Authenticode 签名；v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
-- 真实 `v1.2.0 → v1.3.0` 自动更新安装、重启与恢复验收在 GitHub Release 发布后单独执行并记录，不以本地构建或单元测试替代。
 
 ## 发行与签名状态
 
