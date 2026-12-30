@@ -92,6 +92,26 @@ function Resolve-SignTool {
     throw "signtool.exe was not found. Install the Windows SDK or set LUMEN_SIGNTOOL_PATH."
 }
 
+function Assert-ReleaseAuthenticodeSignature {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [Parameter(Mandatory = $true)][string]$Stage
+    )
+
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne "Valid") {
+        throw "Authenticode verification failed during $Stage for $Path`: $($signature.Status)."
+    }
+    if ($null -eq $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $Certificate.Thumbprint) {
+        throw "Authenticode signer verification failed during $Stage for $Path."
+    }
+    if ($null -eq $signature.TimeStamperCertificate) {
+        throw "Authenticode timestamp verification failed during $Stage for $Path."
+    }
+    return $signature
+}
+
 function Sign-ReleaseArtifact {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -104,10 +124,7 @@ function Sign-ReleaseArtifact {
     if ($LASTEXITCODE -ne 0) {
         throw "signtool signing failed with exit code $LASTEXITCODE for $Path."
     }
-    $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($signature.Status -ne "Valid") {
-        throw "Authenticode verification failed after signing $Path`: $($signature.Status)."
-    }
+    $null = Assert-ReleaseAuthenticodeSignature -Path $Path -Certificate $Certificate -Stage "post-sign verification"
 }
 
 function Sign-UpdaterArtifact {
@@ -214,6 +231,14 @@ try {
     )
 
     if ($DryRun) {
+        if (-not [string]::IsNullOrWhiteSpace($SigningCertificateThumbprint)) {
+            $resolvedSigningCertificate = Resolve-SigningCertificate -Thumbprint $SigningCertificateThumbprint
+            $signingTool = Resolve-SignTool
+            Write-Host "Dry run validated the requested Authenticode certificate and signtool prerequisites."
+        }
+        elseif (-not $AllowUnsigned) {
+            Write-Host "Dry run note: a real build still requires an Authenticode certificate and signtool."
+        }
         if ($conflicts.Count -gt 0) {
             Write-Warning "A real build would refuse to overwrite existing artifacts: $($conflicts -join ', ')"
         }
@@ -340,6 +365,12 @@ try {
         Copy-Item -LiteralPath $builtInstaller -Destination $stagedInstallerPath
         Copy-Item -LiteralPath $builtInstallerSignature -Destination $stagedInstallerSignaturePath
     }
+    if ($null -ne $resolvedSigningCertificate) {
+        $null = Assert-ReleaseAuthenticodeSignature -Path (Join-Path $stagedPortableDirectory "lumen-launcher.exe") -Certificate $resolvedSigningCertificate -Stage "staged portable verification"
+        if ($IncludeInstaller) {
+            $null = Assert-ReleaseAuthenticodeSignature -Path $stagedInstallerPath -Certificate $resolvedSigningCertificate -Stage "staged installer verification"
+        }
+    }
 
     & (Join-Path $PSScriptRoot "generate-third-party-licenses.ps1") -ProjectRoot $root -OutputPath (Join-Path $stagedPortableDirectory "licenses/THIRD-PARTY-LICENSES.txt")
     if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) {
@@ -432,9 +463,12 @@ try {
         Move-Item -LiteralPath $stagedUpdateManifestPath -Destination $updateManifestPath
         $publishedPaths.Add($updateManifestPath)
     }
-    $releasePublished = $true
-
-    $signature = Get-AuthenticodeSignature -LiteralPath $releaseExecutable
+    if ($null -ne $resolvedSigningCertificate) {
+        $signature = Assert-ReleaseAuthenticodeSignature -Path (Join-Path $portableDirectory "lumen-launcher.exe") -Certificate $resolvedSigningCertificate -Stage "final portable executable verification"
+    }
+    else {
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $portableDirectory "lumen-launcher.exe")
+    }
     Write-Host "Release artifacts written without overwriting existing versions:"
     Write-Host "  $archivePath"
     Write-Host "  $checksumPath"
@@ -451,7 +485,12 @@ try {
     }
     Write-Host "  Authenticode: $($signature.Status)"
     if ($IncludeInstaller) {
-        $installerSignature = Get-AuthenticodeSignature -LiteralPath $installerPath
+        if ($null -ne $resolvedSigningCertificate) {
+            $installerSignature = Assert-ReleaseAuthenticodeSignature -Path $installerPath -Certificate $resolvedSigningCertificate -Stage "final installer verification"
+        }
+        else {
+            $installerSignature = Get-AuthenticodeSignature -LiteralPath $installerPath
+        }
         Write-Host "  Installer Authenticode: $($installerSignature.Status)"
         if ($installerSignature.Status -ne "Valid") {
             Write-Warning "The release installer is not signed by a trusted Authenticode certificate."
@@ -460,6 +499,7 @@ try {
     if ($signature.Status -ne "Valid") {
         Write-Warning "The release executable is not signed by a trusted Authenticode certificate."
     }
+    $releasePublished = $true
 }
 finally {
     if (-not $releasePublished -and $publishedPaths.Count -gt 0) {

@@ -145,11 +145,13 @@
 - 真实桌面完成了 `v1.2.0 → v1.3.0` 自动更新验收：将公开 `v1.2.0` 便携包复制到独立测试目录，并把卸载登记临时指向该目录，未改写原有 `C:\Lumen Launcher` 安装。测试版启动后识别 `v1.3.0`，设置页显示下载进度并从 GitHub Release 下载约 `6.3 MB` 的 Setup EXE；校验通过的更新包以 NSIS 被动模式安装，随后自动重启。更新后运行文件为 `34,131,456` 字节、版本 `1.3.0`、SHA-256 `1e0fb887f63b9571294d7e74c6bd71539ae6353d7eb78b6a4232ef508b9a57a`，与已发布 v1.3.0 主 EXE 一致；设置页显示“版本 1.3.0”和“当前已是最新版本”。
 - 自动更新验收关闭测试进程后，原有 `C:\Lumen Launcher` 的 3 个文件、原始 `%APPDATA%\com.lumen.launcher` 的 4 个文件、原始 `%LOCALAPPDATA%\com.lumen.launcher` 的 290 个文件均按路径、大小、修改时间与 SHA-256 逐项核对一致；两个快捷方式、卸载登记和产品登记也精确恢复，无 Lumen 进程残留。测试生成的隔离数据与更新后的测试副本保留在忽略目录 `work/update-ui-20261230-1723/`，不进入仓库交付。
 - v1.3.0 发布提交 `61dda50` 的 GitHub Actions Windows CI（run `52799694352`）已完成并成功；`verify-windows` 作业覆盖前端测试、TypeScript、Vite、fmt、Clippy 严格模式、Rust 测试、离线许可证生成、Tauri Release、发布脚本预演与空白检查。
-- 尚未完成真实 Microsoft 正版账号交互登录与受信任 Authenticode 签名；v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
+- 使用公开 v1.3.0 便携包与隔离 AppData 副本完成了真实正版账号恢复验收：应用读取现有 Windows Credential Manager 条目，真实完成 Microsoft OAuth Token 刷新、Xbox Live、XSTS、Minecraft Services 与 Minecraft Profile 校验；隔离界面显示“Minecraft 正版已验证”及四项链路勾选，隔离账号元数据中的认证与档案时间同步推进。应用按正常刷新规则可能轮换 Windows 凭据管理器中的 Refresh Token，全程未读取、打印或写入日志。验收后原始 `%APPDATA%\com.lumen.launcher` 的 5 个文件与 `%LOCALAPPDATA%\com.lumen.launcher` 的 319 个文件按路径、大小、修改时间与 SHA-256 精确恢复，Windows 凭据条目仍存在且无 Lumen 进程残留；证据保存在忽略目录 `work/auth-restore-20261230-1800/auth-acceptance.json`。本次验证的是“已保存正版凭据恢复”，不是全新的交互式登录，后者仍需账号持有人在 Microsoft 官方页面完成安全确认。
+- 新增 `.github/workflows/signed-release.yml` 手动受保护签名工作流：只接受已存在且与项目版本一致的版本标签，在 `authenticode-signing` Environment 中临时导入 PKCS#12 证书，运行默认门禁的完整发布构建，校验 EXE/Setup EXE 的可信 Authenticode、签名者指纹与 RFC 3161 时间戳，整理含同字节 `latest.json` 的 6 个发布资产为 Actions artifact，并在 `always()` 中清理临时 PFX 与运行器证书。`scripts/build-release.ps1` 在签名后、复制到发布暂存目录后以及写入最终便携目录后均执行相同校验，最终验证失败时会回滚本次输出；`-DryRun` 指定证书指纹时也会验证证书与 `signtool.exe` 前置条件。工作流不会自动创建或覆盖公开 Release。
+- 当前仓库与 GitHub 仍未配置 Environment、证书 Secret 或受信任 Code Signing 证书，因此上述工作流只完成了工程准备，未生成签名构建；已发布的 v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
 
 ## 发行与签名状态
 
-- 当前没有可用的受信任代码签名证书，签名环境变量与证书配置均未建立；发布脚本已设置默认签名门禁，不会在未提供证书且未显式 `-AllowUnsigned` 时完成正式构建。
+- 当前没有可用的受信任代码签名证书，GitHub Environment 与证书 Secret 均未建立；发布脚本与手动签名工作流均已设置默认签名门禁，不会在未提供证书且未显式 `-AllowUnsigned` 时完成正式构建。
 - v1.0.0 资产仍对应 `main` 的 `94ef1ad` 提交并保持不可变；v1.1.0 使用独立提交、标签和发行物，不原地覆盖 `v1.0.0`。
 - v1.1.0 便携目录：`outputs/LUMEN-Launcher-1.1.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.1.0-Windows-x64.zip`（`9,766,221` 字节，SHA-256 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`）；Setup EXE：`outputs/LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`（`6,280,179` 字节，SHA-256 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`）；校验清单：`outputs/SHA256SUMS-1.1.0.txt`。
 - v1.1.0 主 EXE：`31,956,480` 字节，SHA-256 `341a4ec85a0babd2aa1346b3a4900f2117e2999166a2b944a24238246fafe0f7`；ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致。Setup EXE 的 Authenticode 为 `NotSigned`，可单文件安装；便携 ZIP 的 EXE 与 DLL 必须保存在同一目录。
@@ -167,7 +169,7 @@
 - Phase 2 EXE 大小 `31,683,584` 字节，SHA-256 为 `e90ffb6bb616523965ba10c5398599158f02994592205a7432717c46235551ce`；ZIP SHA-256 为 `76adcef9972c86462db146480b265292db86aa35ee1136162ba628bf3cd57760`。
 - 解压版 Phase 2 EXE 的 Authenticode 状态为 `NotSigned`；本次为未签名交付包，不得标记为已签名 Release。
 - 既有 `outputs/LUMEN-Launcher-0.9.0-Windows-x64.zip`、`outputs/LUMEN-Launcher-0.10.0-Windows-x64*`、`outputs/LUMEN-Launcher-0.10.0-Phase2-Windows-x64*` 与既有校验文件保持不变。
-- 后续若需发布已签名安装包，必须先获得受信任 Windows 代码签名证书，完成 EXE/安装器签名与时间戳，并通过 `Get-AuthenticodeSignature` 验证为有效。
+- 后续若需发布已签名安装包，必须先获得受信任 Windows 代码签名证书及对应私钥，在受保护的 `authenticode-signing` Environment 中配置文档列出的 secrets，再对新的不可变版本标签运行 `Signed Release`；输出经人工复核签名、时间戳与校验和后发布，不复用或覆盖已发布资产。
 
 ## 当前边界
 
