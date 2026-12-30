@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.25.0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend tests
+        run: pnpm test
+
+      - name: TypeScript
+        run: pnpm exec tsc --noEmit
+
+      - name: Vite release build
+        run: pnpm exec vite build
+
+      - name: Rust formatting
+        run: cargo fmt --manifest-path src-tauri\Cargo.toml --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri\Cargo.toml --all-targets
+
+      - name: Offline third-party license corpus
+        shell: pwsh
+        run: ./scripts/generate-third-party-licenses.ps1 -OutputPath "$env:RUNNER_TEMP\THIRD-PARTY-LICENSES.txt"
+
+      - name: Tauri release build
+        env:
+          LUMEN_MICROSOFT_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+        run: pnpm exec tauri build --no-bundle --ci
+
+      - name: Validate release packaging
+        env:
+          LUMEN_MICROSOFT_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+        run: ./scripts/build-release.ps1 -DryRun -IncludeInstaller
+
+      - name: Git whitespace check
+        run: git diff --check

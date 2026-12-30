@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 
@@ -221,7 +221,10 @@ impl FabricManager {
         minecraft_version: &str,
     ) -> Result<Vec<FabricLoaderSummary>, String> {
         let minecraft_version = validate_version_id(minecraft_version)?;
-        let catalog = self.fetch_catalog(flavor, &minecraft_version).await?;
+        let cancel = AtomicBool::new(false);
+        let catalog = self
+            .fetch_catalog(flavor, &minecraft_version, &cancel)
+            .await?;
         parse_catalog_summaries(&catalog, flavor, &minecraft_version)
     }
 
@@ -311,6 +314,48 @@ impl FabricManager {
         instance_id: &str,
         loader_version: Option<&str>,
     ) -> Result<FabricInstallResult, String> {
+        self.install_internal(
+            Some(app),
+            instances,
+            vanilla,
+            instance_id,
+            loader_version,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_with_cancel(
+        &self,
+        app: &AppHandle,
+        instances: &InstanceManager,
+        vanilla: &VanillaManager,
+        instance_id: &str,
+        loader_version: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<FabricInstallResult, String> {
+        self.install_internal(
+            Some(app),
+            instances,
+            vanilla,
+            instance_id,
+            loader_version,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install_internal(
+        &self,
+        app: Option<&AppHandle>,
+        instances: &InstanceManager,
+        vanilla: &VanillaManager,
+        instance_id: &str,
+        loader_version: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<FabricInstallResult, String> {
         let _operation = self.operation_lock.lock().await;
         let instance = instances.resolve_instance(instance_id)?;
         let flavor = loader_flavor(&instance.mod_loader)?;
@@ -320,7 +365,7 @@ impl FabricManager {
             .filter(|value| !value.is_empty());
         let mut selected_loader = requested.unwrap_or("").to_string();
         emit_progress(
-            Some(app),
+            app,
             &instance,
             &minecraft_version,
             &selected_loader,
@@ -332,7 +377,7 @@ impl FabricManager {
 
         let outcome = self
             .run_install(
-                Some(app),
+                app,
                 instances,
                 vanilla,
                 &instance,
@@ -340,12 +385,13 @@ impl FabricManager {
                 &minecraft_version,
                 requested,
                 &mut selected_loader,
+                cancel,
             )
             .await;
         match outcome {
             Ok(result) => {
                 emit_progress(
-                    Some(app),
+                    app,
                     &instance,
                     &minecraft_version,
                     &result.loader_version,
@@ -361,7 +407,7 @@ impl FabricManager {
             }
             Err(error) => {
                 emit_progress(
-                    Some(app),
+                    app,
                     &instance,
                     &minecraft_version,
                     &selected_loader,
@@ -383,23 +429,33 @@ impl FabricManager {
         instance_id: &str,
         loader_version: Option<&str>,
     ) -> Result<FabricInstallResult, String> {
-        let _operation = self.operation_lock.lock().await;
-        let instance = instances.resolve_instance(instance_id)?;
-        let flavor = loader_flavor(&instance.mod_loader)?;
-        let minecraft_version = validate_version_id(&instance.minecraft_version)?;
-        let requested = loader_version
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let mut selected_loader = requested.unwrap_or("").to_string();
-        self.run_install(
+        self.install_internal(
             None,
             instances,
             vanilla,
-            &instance,
-            flavor,
-            &minecraft_version,
-            requested,
-            &mut selected_loader,
+            instance_id,
+            loader_version,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn install_without_events_and_cancel(
+        &self,
+        instances: &InstanceManager,
+        vanilla: &VanillaManager,
+        instance_id: &str,
+        loader_version: Option<&str>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<FabricInstallResult, String> {
+        self.install_internal(
+            None,
+            instances,
+            vanilla,
+            instance_id,
+            loader_version,
+            cancel,
         )
         .await
     }
@@ -415,7 +471,9 @@ impl FabricManager {
         minecraft_version: &str,
         requested_loader: Option<&str>,
         selected_loader: &mut String,
+        cancel: Arc<AtomicBool>,
     ) -> Result<FabricInstallResult, String> {
+        ensure_loader_not_cancelled(&cancel, flavor)?;
         let existing_record = vanilla
             .instance_state(instance)?
             .installed_versions
@@ -437,18 +495,30 @@ impl FabricManager {
             match app {
                 Some(app_handle) => {
                     vanilla
-                        .install(app_handle, instances, &instance.id, minecraft_version)
+                        .install_with_cancel(
+                            app_handle,
+                            instances,
+                            &instance.id,
+                            minecraft_version,
+                            cancel.clone(),
+                        )
                         .await?
                         .installed
                 }
                 None => {
                     vanilla
-                        .install_without_events(instances, &instance.id, minecraft_version)
+                        .install_without_events_and_cancel(
+                            instances,
+                            &instance.id,
+                            minecraft_version,
+                            cancel.clone(),
+                        )
                         .await?
                         .installed
                 }
             }
         };
+        ensure_loader_not_cancelled(&cancel, flavor)?;
         let vanilla_root = Path::new(&instance.instance_directory)
             .canonicalize()
             .map_err(|error| format!("无法解析实例目录：{error}"))?;
@@ -469,7 +539,10 @@ impl FabricManager {
             18.0,
             None,
         );
-        let catalog = self.fetch_catalog(flavor, minecraft_version).await?;
+        let catalog = self
+            .fetch_catalog(flavor, minecraft_version, &cancel)
+            .await?;
+        ensure_loader_not_cancelled(&cancel, flavor)?;
         let selected = select_catalog_entry(&catalog, flavor, minecraft_version, requested_loader)?;
         *selected_loader = selected.summary.version.clone();
         let loader_version = selected.summary.version.clone();
@@ -503,8 +576,10 @@ impl FabricManager {
             .fetch_json(
                 &profile_url,
                 &format!("{} Loader profile", flavor.display_name),
+                &cancel,
             )
             .await?;
+        ensure_loader_not_cancelled(&cancel, flavor)?;
         let profile_id = validate_profile(&profile, flavor, minecraft_version)?;
         let main_class = profile
             .get("mainClass")
@@ -526,10 +601,10 @@ impl FabricManager {
 
         let metadata = catalog_library_metadata(&selected.launcher_meta);
         let mut prepared = Vec::with_capacity(profile_libraries.len());
-        let cancelled = AtomicBool::new(false);
         for library in profile_libraries {
+            ensure_loader_not_cancelled(&cancel, flavor)?;
             prepared.push(
-                self.prepare_library(library, &metadata, flavor, &cancelled)
+                self.prepare_library(library, &metadata, flavor, &cancel)
                     .await?,
             );
         }
@@ -538,7 +613,7 @@ impl FabricManager {
             .map(|library| library.task.clone())
             .collect::<Vec<_>>();
         let total = tasks.len().max(1);
-        let control = DownloadControl::new(Arc::new(AtomicBool::new(false)));
+        let control = DownloadControl::new(cancel.clone());
         let mut pending = stream::iter(tasks)
             .map(|task| {
                 let client = self.client.clone();
@@ -578,6 +653,7 @@ impl FabricManager {
                 None,
             );
         }
+        ensure_loader_not_cancelled(&cancel, flavor)?;
 
         emit_progress(
             app,
@@ -601,6 +677,7 @@ impl FabricManager {
             .map(|library| library.enriched)
             .collect::<Vec<_>>();
         merge_loader_profile(&mut merged, &profile, flavor, enriched)?;
+        ensure_loader_not_cancelled(&cancel, flavor)?;
 
         let game_directory = Path::new(&instance.game_directory)
             .canonicalize()
@@ -615,6 +692,7 @@ impl FabricManager {
         let launch_json_path = loader_directory.join("launch.json");
         write_atomic_json(&launch_json_path, &merged)?;
         write_atomic_json(&loader_directory.join("profile.json"), &profile)?;
+        ensure_loader_not_cancelled(&cancel, flavor)?;
         instances.set_mod_loader_version(&instance.id, flavor.id, &loader_version)?;
 
         let now = now_millis();
@@ -660,30 +738,30 @@ impl FabricManager {
         &self,
         flavor: LoaderFlavor,
         minecraft_version: &str,
+        cancel: &AtomicBool,
     ) -> Result<Value, String> {
         let url = meta_url(
             flavor.meta_base,
             &[flavor.api_version, "versions", "loader", minecraft_version],
         )?;
-        self.fetch_json(&url, &format!("{} Loader 版本列表", flavor.display_name))
-            .await
+        self.fetch_json(
+            &url,
+            &format!("{} Loader 版本列表", flavor.display_name),
+            cancel,
+        )
+        .await
     }
 
-    async fn fetch_json(&self, url: &str, label: &str) -> Result<Value, String> {
-        let response = self
-            .client
-            .get(url)
-            .send()
+    async fn fetch_json(
+        &self,
+        url: &str,
+        label: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Value, String> {
+        let bytes = fetch_bytes_with_retry(&self.client, url, None, cancel)
             .await
-            .map_err(|_| format!("无法连接加载器服务以读取 {label}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("读取 {label} 失败（HTTP {}）", status.as_u16()));
-        }
-        response
-            .json::<Value>()
-            .await
-            .map_err(|_| format!("{label} 响应格式异常"))
+            .map_err(|error| format_download_error(&format!("读取 {label}"), error))?;
+        serde_json::from_slice(&bytes).map_err(|_| format!("{label} 响应格式异常"))
     }
 
     async fn prepare_library(
@@ -1125,6 +1203,14 @@ fn format_download_error(context: &str, error: DownloadError) -> String {
     }
 }
 
+fn ensure_loader_not_cancelled(cancel: &AtomicBool, flavor: LoaderFlavor) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        Err(format!("{} Loader 安装已取消", flavor.display_name))
+    } else {
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_progress(
     app: Option<&AppHandle>,
@@ -1226,6 +1312,59 @@ mod tests {
         let missing = manager.loader_state(&instances, &instance.id).unwrap();
         assert!(!missing.installed);
         assert_eq!(missing.requested_version, "0.19.5");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cancelled_loader_install_returns_and_releases_operation_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-loader-cancel-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let instances = InstanceManager::new(root.clone());
+        let vanilla = VanillaManager::new(root.clone());
+        let manager = FabricManager::new(root.clone());
+        let created = instances
+            .create_instance(InstanceInput {
+                name: "Loader Cancel Test".to_string(),
+                minecraft_version: "1.21.1".to_string(),
+                memory_mb: 2048,
+                java_path: String::new(),
+                mod_loader: "fabric".to_string(),
+                mod_loader_version: String::new(),
+            })
+            .unwrap();
+        let instance_id = created.instances[0].id.clone();
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.install_without_events_and_cancel(
+                &instances,
+                &vanilla,
+                &instance_id,
+                Some("0.20.1"),
+                cancel,
+            ),
+        )
+        .await
+        .expect("a pre-cancelled install must return immediately")
+        .unwrap_err();
+        assert!(error.contains("Fabric Loader 安装已取消"));
+
+        let following = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.install_without_events(&instances, &vanilla, "missing-instance", None),
+        )
+        .await
+        .expect("the operation lock must be released after cancellation")
+        .unwrap_err();
+        assert!(following.contains("不存在"));
 
         let _ = fs::remove_dir_all(root);
     }

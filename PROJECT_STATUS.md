@@ -2,8 +2,8 @@
 
 ## 当前基线
 
-- 产品基线版本：`1.0.0`。
-- 当前开发阶段：Phase 2 五页界面、Phase 2.4A 可靠性修复与 v1.0.0 未签名 Windows x64 便携包均已完成；GitHub Release 资产状态以仓库 Releases 为准。
+- 产品基线版本：`1.1.0`。
+- 当前开发阶段：Phase 2 五页界面与 Phase 2.4A 可靠性修复已在 v1.1.0 收口，补齐更新日志恢复、长任务后台执行与取消、暂存清扫、严格静态检查、CI、离线许可证和可重复发布工具；v1.1.0 提供未签名 Windows x64 Setup EXE 与便携 ZIP。GitHub Release 资产状态以仓库 Releases 为准。
 - 当前界面包含实例、Mods、整合包、下载与设置五个主页面。
 - 当前源码没有新增 Mock 页面或演示实例；首次启动的实例库为空。
 - 既有 0.9.0、0.10.0、0.10.0-final 与 0.10.0-Phase2 发行包仅作为不可变历史交付，不应覆盖。
@@ -52,6 +52,12 @@
 - Vanilla/Forge/Java 下载链路支持连接、读取与响应总超时以及分块取消；Forge 安装器支持超时/取消与进程树终止；解压过程增加取消检查点；取消会清理 staging，原子提交失败保留原文件，超时与普通错误分类明确。
 - 游戏进程改为保持挂起直至会话快照持久化成功，失败时终止子进程并释放状态；恢复使用 PID 与进程创建时间联合校验，损坏或缺失进程身份会明确结算，仍运行的真实 Minecraft 不会被误判为已停止，停止前再次验证身份。
 - 损坏的 `instance.json` 被单独隔离并记录错误，不自动覆盖或删除原字节，其他正常实例继续加载；实例配置更新采用原子替换。
+- Prism 实例导入全生命周期复用游戏运行时操作保护；兼容的 Java Runtime 安装命令与删除、游戏启动共享互斥，避免并发绕过保护。
+- Fabric/Quilt Loader 安装已接入整合包更新的取消令牌，前置 Vanilla 下载、元数据请求与依赖下载共享同一取消信号；失败或取消后会释放操作锁和活动任务状态。
+- 整合包更新在备份 `saves`、`options.txt`、`.lumen-modpack.json`、`instance.json` 与受保护文件后，原子写入 `update-journal.json` 再执行文件变更。正常失败会立即幂等回滚；崩溃后启动时按日志结算，目标状态已提交时只删除日志，否则逆序恢复旧文件、状态与实例配置；单个损坏或不安全路径日志会被保留并报告，不阻止其他有效日志恢复，也不会写入越界目标；无法安全结算时阻止后续更新。
+- `.mrpack` 解析、overrides 解压、备份、计划应用、导出扫描/哈希/ZIP 打包已移入阻塞线程并加入分块取消检查；启动时只清理严格匹配 `modpack-<digits>-<digits>` 的自有 staging 目录。
+- 三个整合包弹窗复用同一取消状态 hook，在任务结束或重试时重置取消状态；3 项 Vitest + jsdom 交互测试覆盖取消后重试、`false` 返回和取消失败。
+- 启动恢复或过期 staging 清扫异常除输出标准错误流外，还追加到 `diagnostics/startup-diagnostics.jsonl`；诊断文件达到 1 MiB 时轮转，写入失败不会阻止主窗口启动。
 
 ## 保留的第一阶段真实能力
 
@@ -89,9 +95,28 @@
 - 新 ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致；解压版 EXE 在真实桌面打开可见 `LUMEN Launcher` Tauri 窗口，保持运行并以正常窗口关闭退出码 0，现有 `%APPDATA%\com.lumen.launcher` 文件计数与最新修改时间保持不变。
 - Phase 2.4A 真实验证使用隔离数据副本与隔离测试身份 `RuntimeProbe`：Vanilla 1.21.1、1.5.2 与 Forge 1.21.1（Entity Culling）真实启动和停止通过；通过终止测试宿主模拟 Launcher 崩溃后，Release 桌面版成功重连仍在运行的 Minecraft，停止后会话为 `stopped` / `user_stopped`，日志序号连续唯一。上述结果不等同于 v1.0.0 真实正版账号交互登录验收，v1.0.0 本轮未重新执行该交互链路。
 
+### Phase 2.4A / v1.1.0 后续可靠性加固验证
+
+- Rust 全量目标测试：`156 passed / 0 failed / 10 ignored`。相对 v1.0.0 新增 10 项自动化回归：Prism 导入运行时互斥、Fabric/Quilt 取消后释放操作锁、前置 Vanilla 下载共享取消并清理活动任务、更新日志半更新回滚、已提交目标只清日志、损坏日志隔离且不阻止有效日志恢复、不安全路径拒绝且不触碰目标、过期 staging 精确清扫、overrides 解压取消、启动诊断持久化与轮转。
+- 前端交互测试：`pnpm test` 通过 1 个测试文件、3 个用例，覆盖取消成功后任务结算恢复重试、取消函数返回 `false` 恢复按钮、取消失败显示错误并恢复按钮。
+- `cargo clippy --manifest-path src-tauri\Cargo.toml --all-targets -- -D warnings` 通过且无 warning；`cargo fmt --manifest-path src-tauri\Cargo.toml --check` 通过。
+- `tsc --noEmit` 与 Vite Release 构建通过；Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
+- `tauri build --no-bundle --ci` 使用 LUMEN 公开应用标识构建通过；v1.1.0 主程序文件版本与产品版本均为 `1.1.0`，内嵌公开标识校验匹配既有 `E13A29C0` 前缀，Authenticode 为 `NotSigned`。现有 `outputs/` 中 v1.0.0 与历史发行物未被覆盖。
+- 使用隔离应用标识构建的当前源码 EXE 已打开真实 `LUMEN Launcher` Tauri 桌面窗口并以退出码 0 正常关闭；真实 `%APPDATA%\com.lumen.launcher` 的文件数量与最新修改时间保持不变。
+- `git diff --check` 通过，仅报告 Git 的 LF/CRLF 工作区转换提示。
+- `scripts\generate-third-party-licenses.ps1` 已在隔离输出目录成功生成 294 个 Rust 包、7 个前端生产依赖、202 份规范化许可正文；5 份上游回退正文已固定在 `licenses/upstream/` 并校验规范化 SHA-256，生成过程不再调用网络。
+- `scripts\build-release.ps1 -IncludeInstaller` 生成并核验 v1.1.0 便携 ZIP、单文件 NSIS Setup EXE 与联合校验清单；正式构建默认要求证书存储中的可信 Code Signing 证书、`signtool.exe` 与验证为 `Valid` 的 Authenticode 结果。本机没有可信证书，因此本次明确使用 `-AllowUnsigned`；两个 EXE 的 Authenticode 均为 `NotSigned`，未将其描述为已签名构建。
+- `.github/workflows/ci.yml` 已加入 Windows CI 的前端测试、TypeScript、Vite、fmt、Clippy 严格模式、Rust 测试、离线许可证生成、Tauri Release、发布脚本预演与空白检查；当前尚未通过远程 GitHub Actions runner 实际运行。
+- 当前工作区源码已在隔离 `APPDATA` 中使用真实 Java 与 `RuntimeProbe` 测试身份启动并正常停止 Vanilla 1.21.1 与 1.5.2，确认真实进程创建、运行日志和停止链路；该测试不经过 Tauri 桌面外壳，不能替代正版账号或发行包验收。
+- 当前源码的 Forge 1.21.1 真实回归未完成：官方安装器下载链路实测约 5 KB/s，20 秒仅收到 98,304 / 9,105,353 字节；未将尝试结果记录为通过。
+- 完整业务页面与主题回归沿用上方 v1.0.0 与 Phase 2.4A 记录；当前源码此前已完成隔离构建 EXE 的桌面外壳启动/关闭冒烟。v1.1.0 完成了 TypeScript、Vite、Rust、Tauri Release 与 NSIS Setup EXE 构建，但未再次操作桌面窗口；真实 Microsoft 正版账号交互登录与可信 Authenticode 签名仍未完成。
+
 ## 发行与签名状态
 
-- 当前没有可用的受信任代码签名证书，签名环境变量与证书配置均未建立。
+- 当前没有可用的受信任代码签名证书，签名环境变量与证书配置均未建立；发布脚本已设置默认签名门禁，不会在未提供证书且未显式 `-AllowUnsigned` 时完成正式构建。
+- v1.0.0 资产仍对应 `main` 的 `94ef1ad` 提交并保持不可变；v1.1.0 使用独立提交、标签和发行物，不原地覆盖 `v1.0.0`。
+- v1.1.0 便携目录：`outputs/LUMEN-Launcher-1.1.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.1.0-Windows-x64.zip`（`9,766,221` 字节，SHA-256 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`）；Setup EXE：`outputs/LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`（`6,280,179` 字节，SHA-256 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`）；校验清单：`outputs/SHA256SUMS-1.1.0.txt`。
+- v1.1.0 主 EXE：`31,956,480` 字节，SHA-256 `341a4ec85a0babd2aa1346b3a4900f2117e2999166a2b944a24238246fafe0f7`；ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致。Setup EXE 的 Authenticode 为 `NotSigned`，可单文件安装；便携 ZIP 的 EXE 与 DLL 必须保存在同一目录。
 - v1.0.0 便携目录：`outputs/LUMEN-Launcher-1.0.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.0.0-Windows-x64.zip`；校验清单：`outputs/SHA256SUMS-1.0.0.txt`。
 - v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。
 - v1.0.0 仅发布未签名 Windows x64 便携包，未生成 MSI/NSIS 安装器；解压版 EXE 的 Authenticode 状态为 `NotSigned`，不得标记为已签名 Release。

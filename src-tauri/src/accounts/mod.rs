@@ -724,7 +724,7 @@ impl AccountManager {
         let identity = self
             .identity_from_microsoft_token(&token.access_token, context)
             .await?;
-        ensure_not_cancelled(&context)?;
+        ensure_not_cancelled(context)?;
         self.emit_progress(
             context.app,
             AuthProgressEvent {

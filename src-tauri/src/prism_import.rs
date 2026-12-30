@@ -1,4 +1,5 @@
 use crate::forge::ForgeManager;
+use crate::game::GameManager;
 use crate::instances::{InstanceInput, InstanceManager, LauncherState, ManagedInstance};
 use crate::java::JavaManager;
 use crate::modloaders::FabricManager;
@@ -118,6 +119,7 @@ pub async fn inspect_prism_instance(path: String) -> Result<PrismInstancePreview
         .map_err(|error| format!("Prism 实例检查任务异常：{error}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn import_prism_instance(
     app: &AppHandle,
     instances: &InstanceManager,
@@ -125,6 +127,7 @@ pub async fn import_prism_instance(
     fabric: &FabricManager,
     forge: &ForgeManager,
     java: &JavaManager,
+    game: &GameManager,
     path: String,
     name: Option<String>,
     install_environment: bool,
@@ -136,6 +139,7 @@ pub async fn import_prism_instance(
         fabric,
         forge,
         java,
+        game,
         Path::new(path.trim()),
         name.as_deref(),
         install_environment,
@@ -144,12 +148,14 @@ pub async fn import_prism_instance(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn import_prism_instance_without_events(
     instances: &InstanceManager,
     vanilla: &VanillaManager,
     fabric: &FabricManager,
     forge: &ForgeManager,
     java: &JavaManager,
+    game: &GameManager,
     path: &Path,
     name: Option<&str>,
     install_environment: bool,
@@ -161,6 +167,7 @@ pub(crate) async fn import_prism_instance_without_events(
         fabric,
         forge,
         java,
+        game,
         path,
         name,
         install_environment,
@@ -173,7 +180,9 @@ pub(crate) fn allows_external_mods(instance: &ManagedInstance) -> bool {
     fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<PrismImportMarker>(&bytes).ok())
-        .is_some_and(|marker| marker.schema_version == MARKER_SCHEMA_VERSION && marker.external_mods)
+        .is_some_and(|marker| {
+            marker.schema_version == MARKER_SCHEMA_VERSION && marker.external_mods
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,10 +193,12 @@ async fn run_import(
     fabric: &FabricManager,
     forge: &ForgeManager,
     java: &JavaManager,
+    game: &GameManager,
     source: &Path,
     requested_name: Option<&str>,
     install_environment: bool,
 ) -> Result<PrismImportResult, String> {
+    let _operation = game.reserve_runtime_operation("导入 Prism 实例")?;
     let job_id = new_import_job_id();
     emit_progress(
         app,
@@ -202,10 +213,7 @@ async fn run_import(
         .await
         .map_err(|error| format!("Prism 实例检查任务异常：{error}"))??;
     if !preview.can_import {
-        let error = format!(
-            "无法导入该实例：{}",
-            preview.blocking_issues.join("；")
-        );
+        let error = format!("无法导入该实例：{}", preview.blocking_issues.join("；"));
         emit_progress(
             app,
             &job_id,
@@ -453,9 +461,12 @@ fn rollback_import(
     let result = instances.delete_instance(instance_id.to_string());
     if let Some(previous) = previous_selected {
         if previous != instance_id
-            && instances
-                .launcher_state()
-                .is_ok_and(|state| state.instances.iter().any(|instance| instance.id == previous))
+            && instances.launcher_state().is_ok_and(|state| {
+                state
+                    .instances
+                    .iter()
+                    .any(|instance| instance.id == previous)
+            })
         {
             let _ = instances.select_instance(previous.to_string());
         }
@@ -543,8 +554,7 @@ fn inspect_prism_path(root: &Path) -> Result<PrismInstancePreview, String> {
     let loaders = components
         .iter()
         .filter(|component| {
-            component.supported
-                && matches!(component.kind.as_str(), "fabric" | "quilt" | "forge")
+            component.supported && matches!(component.kind.as_str(), "fabric" | "quilt" | "forge")
         })
         .collect::<Vec<_>>();
     if loaders.len() > 1 {
@@ -572,11 +582,7 @@ fn inspect_prism_path(root: &Path) -> Result<PrismInstancePreview, String> {
         }
         None => {
             blocking_issues.push("mmc-pack.json 缺少受支持的 net.minecraft 组件".to_string());
-            (
-                String::new(),
-                "vanilla".to_string(),
-                String::new(),
-            )
+            (String::new(), "vanilla".to_string(), String::new())
         }
     };
 
@@ -599,7 +605,8 @@ fn inspect_prism_path(root: &Path) -> Result<PrismInstancePreview, String> {
     }
     if let Some(env) = resolve_env(&instance_cfg, &global_cfg) {
         if !env.trim().is_empty() && env.trim() != "{}" && env.trim() != "[]" {
-            warnings.push("已识别 Prism 环境变量配置；当前 LUMEN 启动流程不会应用这些变量".to_string());
+            warnings
+                .push("已识别 Prism 环境变量配置；当前 LUMEN 启动流程不会应用这些变量".to_string());
         }
     }
     for (key, label) in [
@@ -609,7 +616,9 @@ fn inspect_prism_path(root: &Path) -> Result<PrismInstancePreview, String> {
     ] {
         if let Some(value) = effective_setting(key, &instance_cfg, &global_cfg, key) {
             if !value.trim().is_empty() {
-                warnings.push(format!("已识别 Prism {label}，但当前 LUMEN 不会执行：{value}"));
+                warnings.push(format!(
+                    "已识别 Prism {label}，但当前 LUMEN 不会执行：{value}"
+                ));
             }
         }
     }
@@ -675,7 +684,8 @@ fn inspect_prism_path(root: &Path) -> Result<PrismInstancePreview, String> {
     }
 
     for message in &blocking_issues {
-        if message.contains("加载器") || message.contains("组件") || message.contains("NeoForge") {
+        if message.contains("加载器") || message.contains("组件") || message.contains("NeoForge")
+        {
             push_unique(&mut unsupported_components, message.clone());
         }
     }
@@ -771,77 +781,78 @@ fn parse_components(
             .get("dependencyOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let (kind, default_name, supported, message) = match uid.as_str() {
-            "net.minecraft" => (
-                "minecraft",
-                "Minecraft",
-                !version.is_empty(),
-                if version.is_empty() {
-                    Some("Minecraft 组件缺少版本".to_string())
-                } else {
-                    None
-                },
-            ),
-            "net.fabricmc.fabric-loader" => (
-                "fabric",
-                "Fabric Loader",
-                !version.is_empty(),
-                if version.is_empty() {
-                    Some("Fabric Loader 组件缺少版本".to_string())
-                } else {
-                    None
-                },
-            ),
-            "org.quiltmc.quilt-loader" => (
-                "quilt",
-                "Quilt Loader",
-                !version.is_empty(),
-                if version.is_empty() {
-                    Some("Quilt Loader 组件缺少版本".to_string())
-                } else {
-                    None
-                },
-            ),
-            "net.minecraftforge" => (
-                "forge",
-                "Forge",
-                !version.is_empty(),
-                if version.is_empty() {
-                    Some("Forge 组件缺少版本".to_string())
-                } else {
-                    None
-                },
-            ),
-            "net.neoforged" => (
-                "unsupported",
-                "NeoForge",
-                false,
-                Some("暂不支持 NeoForge 组件；请等待 LUMEN 后续版本支持后再导入".to_string()),
-            ),
-            "com.mumfrey.liteloader" => (
-                "unsupported",
-                "LiteLoader",
-                false,
-                Some("暂不支持 LiteLoader 组件".to_string()),
-            ),
-            uid if dependency_only || is_known_dependency_component(uid) => (
-                "dependency",
-                uid,
-                true,
-                Some(format!(
+        let (kind, default_name, supported, message) =
+            match uid.as_str() {
+                "net.minecraft" => (
+                    "minecraft",
+                    "Minecraft",
+                    !version.is_empty(),
+                    if version.is_empty() {
+                        Some("Minecraft 组件缺少版本".to_string())
+                    } else {
+                        None
+                    },
+                ),
+                "net.fabricmc.fabric-loader" => (
+                    "fabric",
+                    "Fabric Loader",
+                    !version.is_empty(),
+                    if version.is_empty() {
+                        Some("Fabric Loader 组件缺少版本".to_string())
+                    } else {
+                        None
+                    },
+                ),
+                "org.quiltmc.quilt-loader" => (
+                    "quilt",
+                    "Quilt Loader",
+                    !version.is_empty(),
+                    if version.is_empty() {
+                        Some("Quilt Loader 组件缺少版本".to_string())
+                    } else {
+                        None
+                    },
+                ),
+                "net.minecraftforge" => (
+                    "forge",
+                    "Forge",
+                    !version.is_empty(),
+                    if version.is_empty() {
+                        Some("Forge 组件缺少版本".to_string())
+                    } else {
+                        None
+                    },
+                ),
+                "net.neoforged" => (
+                    "unsupported",
+                    "NeoForge",
+                    false,
+                    Some("暂不支持 NeoForge 组件；请等待 LUMEN 后续版本支持后再导入".to_string()),
+                ),
+                "com.mumfrey.liteloader" => (
+                    "unsupported",
+                    "LiteLoader",
+                    false,
+                    Some("暂不支持 LiteLoader 组件".to_string()),
+                ),
+                uid if dependency_only || is_known_dependency_component(uid) => (
+                    "dependency",
+                    uid,
+                    true,
+                    Some(format!(
                     "Prism 内部依赖组件 {uid} {version} 将由 LUMEN 官方元数据与加载器安装器重建"
                 )),
-            ),
-            _ => (
-                "unsupported",
-                uid.as_str(),
-                false,
-                Some(format!(
+                ),
+                _ => (
+                    "unsupported",
+                    uid.as_str(),
+                    false,
+                    Some(format!(
                     "不支持 Prism 组件 {uid} {}；LUMEN 当前仅支持 Vanilla、Fabric、Quilt 与 Forge",
                     if version.is_empty() { "(无版本)" } else { &version }
                 )),
-            ),
-        };
+                ),
+            };
         let name = if cached_name.is_empty() {
             default_name.to_string()
         } else {
@@ -883,10 +894,8 @@ fn parse_components(
             .iter_mut()
             .filter(|component| component.uid == "net.minecraftforge")
         {
-            component.version = strip_minecraft_forge_prefix(
-                &component.version,
-                Some(minecraft_version.as_str()),
-            );
+            component.version =
+                strip_minecraft_forge_prefix(&component.version, Some(minecraft_version.as_str()));
         }
     }
     for component in result
@@ -1023,7 +1032,8 @@ fn parse_patches(
             continue;
         }
         if let Some(component) = components.iter().find(|component| component.uid == uid) {
-            if !version.is_empty() && !component.version.is_empty() && version != component.version {
+            if !version.is_empty() && !component.version.is_empty() && version != component.version
+            {
                 blocking_issues.push(format!(
                     "patches/{file_name} 的版本 {version} 与 mmc-pack.json 中的 {} 不一致",
                     component.version
@@ -1160,7 +1170,9 @@ fn parse_ini(path: &Path) -> Result<HashMap<String, String>, String> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            include_section = line.trim_matches(['[', ']']).eq_ignore_ascii_case("General");
+            include_section = line
+                .trim_matches(['[', ']'])
+                .eq_ignore_ascii_case("General");
             continue;
         }
         if !include_section {
@@ -1285,8 +1297,7 @@ fn copy_game_payload(
     app: &Option<AppHandle>,
     job_id: &str,
 ) -> Result<(), String> {
-    fs::create_dir_all(destination)
-        .map_err(|error| format!("创建目标游戏目录失败：{error}"))?;
+    fs::create_dir_all(destination).map_err(|error| format!("创建目标游戏目录失败：{error}"))?;
     let source = source
         .canonicalize()
         .map_err(|error| format!("无法解析源游戏目录：{error}"))?;
@@ -1315,28 +1326,24 @@ fn copy_game_payload(
             let metadata = fs::symlink_metadata(&source_path)
                 .map_err(|error| format!("读取 {} 失败：{error}", source_path.display()))?;
             if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
-                return Err(format!(
-                    "源游戏目录包含符号链接或目录联接：{relative_text}"
-                ));
+                return Err(format!("源游戏目录包含符号链接或目录联接：{relative_text}"));
             }
             let destination_path = destination.join(&relative);
             if metadata.is_dir() {
-                fs::create_dir_all(&destination_path)
-                    .map_err(|error| format!("创建目录 {} 失败：{error}", destination_path.display()))?;
+                fs::create_dir_all(&destination_path).map_err(|error| {
+                    format!("创建目录 {} 失败：{error}", destination_path.display())
+                })?;
                 stack.push((source_path, relative));
             } else if metadata.is_file() {
                 if let Some(parent) = destination_path.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|error| format!("创建目录 {} 失败：{error}", parent.display()))?;
                 }
-                fs::copy(&source_path, &destination_path).map_err(|error| {
-                    format!(
-                        "复制文件 {relative_text} 失败：{error}"
-                    )
-                })?;
+                fs::copy(&source_path, &destination_path)
+                    .map_err(|error| format!("复制文件 {relative_text} 失败：{error}"))?;
                 copied_files += 1;
                 copied_bytes = copied_bytes.saturating_add(metadata.len());
-                if copied_files % 128 == 0 {
+                if copied_files.is_multiple_of(128) {
                     emit_progress(
                         app.as_ref(),
                         job_id,
@@ -1391,12 +1398,14 @@ fn count_mods(mods_dir: &Path) -> usize {
         .filter_map(Result::ok)
         .filter(|entry| {
             entry.file_type().is_ok_and(|kind| kind.is_file())
-                && entry.path().extension().and_then(|value| value.to_str()).is_some_and(
-                    |extension| {
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| {
                         extension.eq_ignore_ascii_case("jar")
                             || extension.eq_ignore_ascii_case("disabled")
-                    },
-                )
+                    })
         })
         .count()
 }
@@ -1417,7 +1426,11 @@ fn count_children(path: &Path) -> usize {
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file() || kind.is_dir()))
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_file() || kind.is_dir())
+        })
         .count()
 }
 
@@ -1461,14 +1474,10 @@ fn validate_imported_name(name: &str) -> Option<String> {
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let metadata = fs::metadata(path)
-        .map_err(|error| format!("读取 {} 信息失败：{error}", path.display()))?;
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("读取 {} 信息失败：{error}", path.display()))?;
     if metadata.len() > limit {
-        return Err(format!(
-            "{} 超过大小限制（{} 字节）",
-            path.display(),
-            limit
-        ));
+        return Err(format!("{} 超过大小限制（{} 字节）", path.display(), limit));
     }
     fs::read(path).map_err(|error| format!("读取 {} 失败：{error}", path.display()))
 }
@@ -1476,10 +1485,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 fn is_known_dependency_component(uid: &str) -> bool {
     matches!(
         uid,
-        "org.lwjgl"
-            | "org.lwjgl3"
-            | "net.fabricmc.intermediary"
-            | "org.quiltmc.hashed"
+        "org.lwjgl" | "org.lwjgl3" | "net.fabricmc.intermediary" | "org.quiltmc.hashed"
     )
 }
 
@@ -1546,4 +1552,86 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse_point(_metadata: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TestRoot {
+        path: PathBuf,
+    }
+
+    impl TestRoot {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lumen-prism-{label}-{}-{}",
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn prism_import_rejects_existing_runtime_operation_and_releases_after_drop() {
+        let root = TestRoot::new("runtime-reservation");
+        let instances = InstanceManager::new(root.path.clone());
+        let vanilla = VanillaManager::new(root.path.clone());
+        let fabric = FabricManager::new(root.path.clone());
+        let forge = ForgeManager::new(root.path.clone());
+        let java = JavaManager::new(root.path.clone());
+        let game = GameManager::new(root.path.clone());
+        let missing_source = root.path.join("missing-prism-instance");
+
+        let held = game
+            .reserve_runtime_operation("更新整合包")
+            .expect("hold a conflicting runtime operation");
+        let blocked = import_prism_instance_without_events(
+            &instances,
+            &vanilla,
+            &fabric,
+            &forge,
+            &java,
+            &game,
+            &missing_source,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            blocked.contains("暂时不能导入 Prism 实例"),
+            "unexpected reservation error: {blocked}"
+        );
+
+        drop(held);
+        let released = import_prism_instance_without_events(
+            &instances,
+            &vanilla,
+            &fabric,
+            &forge,
+            &java,
+            &game,
+            &missing_source,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            released.contains("目录不存在"),
+            "import should proceed past the released reservation: {released}"
+        );
+    }
 }

@@ -4,8 +4,9 @@ use crate::instances::{InstanceInput, InstanceManager, ManagedInstance};
 use crate::java::JavaManager;
 use crate::modloaders::FabricManager;
 use crate::vanilla::download::{
-    copy_file_atomic, download_task, normalize_sha1, now_millis, validate_version_id,
-    write_atomic_json, DownloadControl, DownloadError, FileKind, FileTask,
+    copy_file_atomic_cancellable, copy_file_atomic_cancellable_sync, copy_file_atomic_sync,
+    download_task, normalize_sha1, now_millis, validate_version_id, write_atomic_json,
+    DownloadControl, DownloadError, FileKind, FileTask,
 };
 use crate::vanilla::VanillaManager;
 use futures_util::{stream, StreamExt};
@@ -30,6 +31,8 @@ const API_BASE: &str = "https://api.modrinth.com/v2";
 const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE: &str = ".lumen-modpack.json";
 const MOD_STATE_FILE: &str = ".lumen-mod-state.json";
+const UPDATE_JOURNAL_FILE: &str = "update-journal.json";
+const UPDATE_JOURNAL_SCHEMA_VERSION: u32 = 1;
 const MAX_LIMIT: u32 = 20;
 const MAX_API_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -305,6 +308,54 @@ impl ModpackManager {
         self.shared_root().join("staging").join(job_id)
     }
 
+    pub fn cleanup_stale_staging(&self) -> Vec<String> {
+        let staging_root = self.shared_root().join("staging");
+        let entries = match fs::read_dir(&staging_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                return vec![format!(
+                    "读取整合包暂存目录 {} 失败：{error}",
+                    staging_root.display()
+                )];
+            }
+        };
+        let mut issues = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    issues.push(format!("读取整合包暂存目录项失败：{error}"));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_modpack_staging_job_name(&name) {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    issues.push(format!(
+                        "读取过期整合包暂存目录 {} 失败：{error}",
+                        entry.path().display()
+                    ));
+                    continue;
+                }
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            if let Err(error) = fs::remove_dir_all(entry.path()) {
+                issues.push(format!(
+                    "清理过期整合包暂存目录 {} 失败：{error}",
+                    entry.path().display()
+                ));
+            }
+        }
+        issues
+    }
+
     pub fn cancel_operation(&self) -> bool {
         let active = self
             .active
@@ -447,6 +498,26 @@ impl ModpackManager {
     }
 }
 
+fn is_modpack_staging_job_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("modpack-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(stamp) = parts.next() else {
+        return false;
+    };
+    let Some(sequence) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    !stamp.is_empty()
+        && !sequence.is_empty()
+        && stamp.bytes().all(|byte| byte.is_ascii_digit())
+        && sequence.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +637,51 @@ mod tests {
 
     fn read_relative(root: &Path, relative: &str) -> Vec<u8> {
         fs::read(join_relative(root, relative)).unwrap()
+    }
+
+    #[test]
+    fn cleanup_stale_staging_removes_only_owned_job_directories() {
+        let root = TestRoot::new("stale-staging");
+        let manager = ModpackManager::new(root.path.clone());
+        let staging = root.path.join("shared/modpacks/staging");
+        write_relative(&staging, "modpack-100-2/game/mods/partial.jar", b"partial");
+        write_relative(&staging, "user-created/keep.txt", b"keep");
+        write_relative(&staging, "modpack-not-a-job/keep.txt", b"keep");
+
+        let issues = manager.cleanup_stale_staging();
+        assert!(issues.is_empty(), "unexpected cleanup issues: {issues:?}");
+        assert!(!staging.join("modpack-100-2").exists());
+        assert_eq!(read_relative(&staging, "user-created/keep.txt"), b"keep");
+        assert_eq!(
+            read_relative(&staging, "modpack-not-a-job/keep.txt"),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn cancelled_override_extraction_stops_before_writing_and_staging_cleans_up() {
+        let root = TestRoot::new("cancel-overrides");
+        let archive = root.path.join("cancel.mrpack");
+        write_pack(
+            &archive,
+            &index_value(
+                "1.0.0",
+                "Cancel Fixture",
+                Vec::new(),
+                json!({ "minecraft": "1.21.1", "fabric-loader": "0.16.10" }),
+            ),
+            vec![("overrides/config/cancel.toml", b"should-not-write".to_vec())],
+        );
+        let parsed = parse_archive_path(&archive).unwrap();
+        let staging = root.path.join("staging/modpack-100-3");
+        fs::create_dir_all(&staging).unwrap();
+        let cancel = AtomicBool::new(true);
+
+        let error = extract_overrides_to_staging(&archive, &parsed, &staging, &cancel).unwrap_err();
+        assert_eq!(error, "整合包操作已取消");
+        assert!(!staging.join("overrides/config/cancel.toml").exists());
+        fs::remove_dir_all(&staging).unwrap();
+        assert!(!staging.exists());
     }
 
     #[test]
@@ -1042,7 +1158,15 @@ mod tests {
         };
         write_persisted_state(&instance, &old_state).unwrap();
         let backup_dir = create_update_backup_dir(&instance).unwrap();
-        prepare_update_backup(&instance, &old_state, &plan, &backup_dir, &canonical_root).unwrap();
+        prepare_update_backup(
+            &instance,
+            &old_state,
+            &plan,
+            &backup_dir,
+            &canonical_root,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             fs::read(backup_dir.join("saves/World/level.dat")).unwrap(),
             b"precious-world"
@@ -1060,10 +1184,14 @@ mod tests {
             b"custom-value"
         );
 
-        let applied =
-            apply_update_plan(&canonical_root, &backup_dir, &plan, &AtomicBool::new(false))
-                .await
-                .unwrap();
+        let applied = apply_update_plan(
+            &canonical_root,
+            &backup_dir,
+            &plan,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
         assert_eq!(read_relative(&game_root, "mods/update.jar"), b"new-update");
         assert_eq!(read_relative(&game_root, "mods/add.jar"), b"new-add");
         assert!(!game_root.join("mods/remove.jar").exists());
@@ -1093,6 +1221,297 @@ mod tests {
         assert_eq!(read_relative(&game_root, "mods/remove.jar"), b"old-remove");
         assert!(!game_root.join("mods/add.jar").exists());
         assert!(!game_root.join("config/new.toml").exists());
+    }
+
+    struct UpdateRecoveryFixture {
+        _root: TestRoot,
+        instances: InstanceManager,
+        instance: ManagedInstance,
+        plan: UpdatePlan,
+        backup_dir: PathBuf,
+        old_state: PersistedModpackState,
+        canonical_root: PathBuf,
+        target: UpdateJournalTarget,
+        journal_path: PathBuf,
+    }
+
+    fn update_recovery_fixture(label: &str) -> UpdateRecoveryFixture {
+        let root = TestRoot::new(label);
+        let instances = InstanceManager::new(root.path.clone());
+        let created = instances
+            .create_instance(InstanceInput {
+                name: "Recovery Pack".to_string(),
+                minecraft_version: "1.21.1".to_string(),
+                memory_mb: 4096,
+                java_path: String::new(),
+                mod_loader: "fabric".to_string(),
+                mod_loader_version: "0.16.10".to_string(),
+            })
+            .unwrap();
+        let instance_id = created.selected_instance_id.unwrap();
+        let instance = instances.resolve_instance(&instance_id).unwrap();
+        let canonical_root = canonical_game_root(&instance).unwrap();
+        let game_root = game_root(&instance);
+        write_relative(&game_root, "mods/update.jar", b"old-update");
+        write_relative(&game_root, "mods/remove.jar", b"old-remove");
+        let old_records = BTreeMap::from([
+            (
+                "mods/remove.jar".to_string(),
+                make_record("mods/remove.jar", ManagedOrigin::Download, b"old-remove"),
+            ),
+            (
+                "mods/update.jar".to_string(),
+                make_record("mods/update.jar", ManagedOrigin::Download, b"old-update"),
+            ),
+        ]);
+        let old_state = PersistedModpackState {
+            schema_version: STATE_SCHEMA_VERSION,
+            pack: InstalledModpack {
+                instance_id: instance.id.clone(),
+                instance_name: instance.name.clone(),
+                project_id: Some("proj1234".to_string()),
+                version_id: Some("version1".to_string()),
+                slug: Some("fixture".to_string()),
+                title: "Recovery Pack".to_string(),
+                version_number: "1.0.0".to_string(),
+                minecraft_version: "1.21.1".to_string(),
+                loader: "fabric".to_string(),
+                loader_version: "0.16.10".to_string(),
+                icon_url: None,
+                source: "modrinth".to_string(),
+                installed_at: 1,
+                updated_at: 1,
+                file_count: old_records.len(),
+                total_bytes: 0,
+            },
+            manifest_version_id: "1.0.0".to_string(),
+            manifest_name: "Recovery Pack".to_string(),
+            manifest_summary: None,
+            dependencies: BTreeMap::from([("minecraft".to_string(), "1.21.1".to_string())]),
+            managed_files: old_records,
+        };
+        write_persisted_state(&instance, &old_state).unwrap();
+
+        let staging_game = root.path.join("staging/game");
+        write_relative(&staging_game, "mods/update.jar", b"new-update");
+        write_relative(&staging_game, "mods/add.jar", b"new-add");
+        let target_records = BTreeMap::from([
+            (
+                "mods/add.jar".to_string(),
+                make_record("mods/add.jar", ManagedOrigin::Download, b"new-add"),
+            ),
+            (
+                "mods/update.jar".to_string(),
+                make_record("mods/update.jar", ManagedOrigin::Download, b"new-update"),
+            ),
+        ]);
+        let plan = build_update_plan(
+            &canonical_root,
+            &staging_game,
+            &old_state.managed_files,
+            &target_records,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(plan.added, 1);
+        assert_eq!(plan.updated, 1);
+        assert_eq!(plan.removed, 1);
+
+        let backup_dir = create_update_backup_dir(&instance).unwrap();
+        prepare_update_backup(
+            &instance,
+            &old_state,
+            &plan,
+            &backup_dir,
+            &canonical_root,
+            None,
+        )
+        .unwrap();
+        let target = UpdateJournalTarget {
+            manifest_version_id: "2.0.0".to_string(),
+            pack_version_id: "version2".to_string(),
+            pack_version_number: "2.0.0".to_string(),
+            pack_updated_at: 700,
+        };
+        let journal_path = write_update_journal(
+            &instance,
+            &plan,
+            &backup_dir,
+            &canonical_root,
+            target.clone(),
+        )
+        .unwrap();
+        assert!(journal_path.is_file());
+        assert!(backup_dir.join("instance.json").is_file());
+
+        UpdateRecoveryFixture {
+            _root: root,
+            instances,
+            instance,
+            plan,
+            backup_dir,
+            old_state,
+            canonical_root,
+            target,
+            journal_path,
+        }
+    }
+
+    #[tokio::test]
+    async fn update_journal_rolls_back_partial_apply_after_crash() {
+        let fixture = update_recovery_fixture("recovery-rollback");
+        let applied = apply_update_plan(
+            &fixture.canonical_root,
+            &fixture.backup_dir,
+            &fixture.plan,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        drop(applied);
+        let game_root = game_root(&fixture.instance);
+        assert_eq!(read_relative(&game_root, "mods/update.jar"), b"new-update");
+        assert_eq!(read_relative(&game_root, "mods/add.jar"), b"new-add");
+        assert!(!game_root.join("mods/remove.jar").exists());
+
+        fixture
+            .instances
+            .set_mod_loader_version(&fixture.instance.id, "fabric", "0.17.0")
+            .unwrap();
+        assert_eq!(
+            recover_instance_update_journals(&fixture.instance).unwrap(),
+            1
+        );
+
+        assert_eq!(read_relative(&game_root, "mods/update.jar"), b"old-update");
+        assert_eq!(read_relative(&game_root, "mods/remove.jar"), b"old-remove");
+        assert!(!game_root.join("mods/add.jar").exists());
+        let restored_instance = fixture
+            .instances
+            .resolve_instance(&fixture.instance.id)
+            .unwrap();
+        assert_eq!(restored_instance.mod_loader_version, "0.16.10");
+        let restored_state = load_persisted_state(&restored_instance)
+            .unwrap()
+            .expect("restored modpack state");
+        assert_eq!(restored_state.manifest_version_id, "1.0.0");
+        assert_eq!(restored_state.pack.version_id.as_deref(), Some("version1"));
+        assert!(!fixture.journal_path.exists());
+    }
+
+    #[tokio::test]
+    async fn update_journal_keeps_committed_target_and_only_clears_journal() {
+        let fixture = update_recovery_fixture("recovery-committed");
+        let applied = apply_update_plan(
+            &fixture.canonical_root,
+            &fixture.backup_dir,
+            &fixture.plan,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        drop(applied);
+        fixture
+            .instances
+            .set_mod_loader_version(&fixture.instance.id, "fabric", "0.17.0")
+            .unwrap();
+        let updated_instance = fixture
+            .instances
+            .resolve_instance(&fixture.instance.id)
+            .unwrap();
+        let mut updated_pack = fixture.old_state.pack.clone();
+        updated_pack.version_id = Some(fixture.target.pack_version_id.clone());
+        updated_pack.version_number = fixture.target.pack_version_number.clone();
+        updated_pack.loader_version = "0.17.0".to_string();
+        updated_pack.updated_at = fixture.target.pack_updated_at;
+        updated_pack.file_count = fixture.plan.final_records.len();
+        let new_state = PersistedModpackState {
+            schema_version: STATE_SCHEMA_VERSION,
+            pack: updated_pack,
+            manifest_version_id: fixture.target.manifest_version_id.clone(),
+            manifest_name: "Recovery Pack 2.0".to_string(),
+            manifest_summary: None,
+            dependencies: fixture.old_state.dependencies.clone(),
+            managed_files: fixture.plan.final_records.clone(),
+        };
+        write_persisted_state(&updated_instance, &new_state).unwrap();
+
+        assert_eq!(
+            recover_instance_update_journals(&fixture.instance).unwrap(),
+            1
+        );
+
+        let game_root = game_root(&fixture.instance);
+        assert_eq!(read_relative(&game_root, "mods/update.jar"), b"new-update");
+        assert_eq!(read_relative(&game_root, "mods/add.jar"), b"new-add");
+        assert!(!game_root.join("mods/remove.jar").exists());
+        let committed_instance = fixture
+            .instances
+            .resolve_instance(&fixture.instance.id)
+            .unwrap();
+        assert_eq!(committed_instance.mod_loader_version, "0.17.0");
+        let committed_state = load_persisted_state(&committed_instance)
+            .unwrap()
+            .expect("committed modpack state");
+        assert_eq!(
+            committed_state.manifest_version_id,
+            fixture.target.manifest_version_id
+        );
+        assert_eq!(
+            committed_state.pack.updated_at,
+            fixture.target.pack_updated_at
+        );
+        assert!(!fixture.journal_path.exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_corrupt_journal_and_still_rolls_back_valid_journal() {
+        let fixture = update_recovery_fixture("recovery-corrupt-isolated");
+        let applied = apply_update_plan(
+            &fixture.canonical_root,
+            &fixture.backup_dir,
+            &fixture.plan,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        drop(applied);
+
+        let corrupt_dir = fixture.backup_dir.parent().unwrap().join("modpack-corrupt");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_path = corrupt_dir.join(UPDATE_JOURNAL_FILE);
+        let corrupt_bytes = b"{not valid journal json";
+        fs::write(&corrupt_path, corrupt_bytes).unwrap();
+
+        let error = recover_instance_update_journals(&fixture.instance).unwrap_err();
+        assert!(error.contains("更新恢复日志损坏"));
+        assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+        assert!(!fixture.journal_path.exists());
+
+        let game_root = game_root(&fixture.instance);
+        assert_eq!(read_relative(&game_root, "mods/update.jar"), b"old-update");
+        assert_eq!(read_relative(&game_root, "mods/remove.jar"), b"old-remove");
+        assert!(!game_root.join("mods/add.jar").exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_unsafe_journal_path_without_touching_the_target() {
+        let fixture = update_recovery_fixture("recovery-unsafe-path");
+        let mut journal = read_update_journal(&fixture.journal_path).unwrap();
+        journal.changes[0].path = "../escape.txt".to_string();
+        journal.changes[0].original_existed = false;
+        let journal_bytes = serde_json::to_vec(&journal).unwrap();
+        fs::write(&fixture.journal_path, &journal_bytes).unwrap();
+        let escaped_target = PathBuf::from(&fixture.instance.instance_directory).join("escape.txt");
+        fs::write(&escaped_target, b"sentinel").unwrap();
+
+        let error = recover_instance_update_journals(&fixture.instance).unwrap_err();
+        assert!(error.contains("不安全路径段"));
+        assert_eq!(fs::read(&fixture.journal_path).unwrap(), journal_bytes);
+        assert_eq!(fs::read(&escaped_target).unwrap(), b"sentinel");
+        let game_root = game_root(&fixture.instance);
+        assert_eq!(read_relative(&game_root, "mods/update.jar"), b"old-update");
+        assert_eq!(read_relative(&game_root, "mods/remove.jar"), b"old-remove");
     }
 
     #[tokio::test]
@@ -1143,14 +1562,13 @@ mod tests {
 
         let manager = ModpackManager::new(root.path.join("appdata"));
         let destination = root.path.join("existing-export.mrpack");
-        let result = export_pack_core(
+        let result = export_pack_core_blocking(
             &instance,
             None,
             destination.to_str().unwrap(),
             Arc::new(AtomicBool::new(false)),
             None,
         )
-        .await
         .unwrap();
         assert_eq!(result.manifest_files, 1);
         assert_eq!(result.override_files, 4);
@@ -1268,14 +1686,13 @@ mod tests {
         assert_eq!(owned[0].path, game_root.join("mods").join("local.jar"));
 
         let destination = root.path.join("roundtrip.mrpack");
-        let result = export_pack_core(
+        let result = export_pack_core_blocking(
             &instance,
             Some(&state),
             destination.to_str().unwrap(),
             Arc::new(AtomicBool::new(false)),
             None,
         )
-        .await
         .unwrap();
         assert_eq!(result.manifest_files, 0);
         assert_eq!(result.override_files, 4);
@@ -1303,7 +1720,7 @@ mod tests {
             &staged_game,
             &canonical_imported,
             &imported_records,
-            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
@@ -1816,7 +2233,7 @@ struct PreparedOverride {
     size: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ParsedArchive {
     index: MrpackIndex,
     manifest_files: Vec<PreparedManifestFile>,
@@ -1826,6 +2243,16 @@ struct ParsedArchive {
 }
 
 fn parse_archive_path(path: &Path) -> Result<ParsedArchive, String> {
+    parse_archive_path_with_cancel(path, None)
+}
+
+fn parse_archive_path_with_cancel(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<ParsedArchive, String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err("整合包操作已取消".to_string());
+    }
     let metadata = fs::metadata(path)
         .map_err(|error| format!("读取整合包文件 {} 失败：{error}", path.display()))?;
     if !metadata.is_file() {
@@ -1842,7 +2269,7 @@ fn parse_archive_path(path: &Path) -> Result<ParsedArchive, String> {
         File::open(path).map_err(|error| format!("打开整合包 {} 失败：{error}", path.display()))?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| format!("解析 .mrpack ZIP 失败：{error}"))?;
-    if archive.len() == 0 || archive.len() > MAX_ARCHIVE_ENTRIES {
+    if archive.is_empty() || archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(format!(
             "整合包条目数量异常：{}（上限 {}）",
             archive.len(),
@@ -1857,6 +2284,9 @@ fn parse_archive_path(path: &Path) -> Result<ParsedArchive, String> {
     let mut ignored_server_overrides = false;
 
     for index in 0..archive.len() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err("整合包操作已取消".to_string());
+        }
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("读取整合包条目失败：{error}"))?;
@@ -1999,6 +2429,18 @@ fn parse_archive_path(path: &Path) -> Result<ParsedArchive, String> {
         total_bytes,
         warnings,
     })
+}
+
+async fn parse_archive_path_async(
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<ParsedArchive, String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        parse_archive_path_with_cancel(&path, Some(cancel.as_ref()))
+    })
+    .await
+    .map_err(|error| format!("解析整合包归档任务异常：{error}"))?
 }
 
 fn insert_override_candidate(
@@ -2298,31 +2740,41 @@ fn host_is_public(host: &str) -> bool {
     true
 }
 
-fn sha512_file(path: &Path) -> Result<String, String> {
+fn file_hashes_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, String, u64), String> {
+    let metadata = fs::metadata(path).map_err(|error| format!("读取文件信息失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("路径不是普通文件：{}", path.display()));
+    }
     let mut file =
         File::open(path).map_err(|error| format!("读取文件 {} 失败：{error}", path.display()))?;
-    let mut hasher = Sha512::new();
+    let mut sha1 = Sha1::new();
+    let mut sha512 = Sha512::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err("整合包操作已取消".to_string());
+        }
         let read = file
             .read(&mut buffer)
             .map_err(|error| format!("读取文件 {} 失败：{error}", path.display()))?;
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        sha1.update(&buffer[..read]);
+        sha512.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((
+        format!("{:x}", sha1.finalize()),
+        format!("{:x}", sha512.finalize()),
+        metadata.len(),
+    ))
 }
 
 fn file_hashes(path: &Path) -> Result<(String, String, u64), String> {
-    let metadata = fs::metadata(path).map_err(|error| format!("读取文件信息失败：{error}"))?;
-    if !metadata.is_file() {
-        return Err(format!("路径不是普通文件：{}", path.display()));
-    }
-    let sha1 = crate::vanilla::download::sha1_file(path)?;
-    let sha512 = sha512_file(path)?;
-    Ok((sha1, sha512, metadata.len()))
+    file_hashes_cancellable(path, None)
 }
 
 fn verify_file_hashes(
@@ -2344,15 +2796,16 @@ fn verify_file_hashes(
     Ok(())
 }
 
-struct ProgressReporter<'a> {
-    app: Option<&'a AppHandle>,
+#[derive(Clone)]
+struct ProgressReporter {
+    app: Option<AppHandle>,
     snapshot: ModpackInstallSnapshot,
 }
 
-impl<'a> ProgressReporter<'a> {
-    fn new(app: Option<&'a AppHandle>, job_id: &str, operation: &str, pack_title: &str) -> Self {
+impl ProgressReporter {
+    fn new(app: Option<&AppHandle>, job_id: &str, operation: &str, pack_title: &str) -> Self {
         Self {
-            app,
+            app: app.cloned(),
             snapshot: ModpackInstallSnapshot {
                 job_id: job_id.to_string(),
                 operation: operation.to_string(),
@@ -2370,7 +2823,7 @@ impl<'a> ProgressReporter<'a> {
     }
 
     fn emit(&self) {
-        if let Some(app) = self.app {
+        if let Some(app) = self.app.as_ref() {
             let _ = app.emit(MODPACK_PROGRESS_EVENT, self.snapshot.clone());
         }
     }
@@ -2407,9 +2860,15 @@ impl<'a> ProgressReporter<'a> {
     }
 
     fn complete(&mut self, message: impl Into<String>) {
+        let total = self.snapshot.total;
+        self.complete_with_total(message, total);
+    }
+
+    fn complete_with_total(&mut self, message: impl Into<String>, total: u64) {
         self.snapshot.stage = "completed".to_string();
         self.snapshot.message = message.into();
-        self.snapshot.current = self.snapshot.total;
+        self.snapshot.current = total;
+        self.snapshot.total = total;
         self.snapshot.percent = 100.0;
         self.snapshot.error = None;
         self.snapshot.updated_at = now_millis();
@@ -2520,6 +2979,9 @@ fn extract_overrides_to_staging(
     staging_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<BTreeMap<String, ManagedFileRecord>, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("整合包操作已取消".to_string());
+    }
     let overrides_root = staging_dir.join("overrides");
     if overrides_root.exists() {
         fs::remove_dir_all(&overrides_root)
@@ -2706,7 +3168,7 @@ async fn download_manifest_files(
     manager: &ModpackManager,
     files: &[PreparedManifestFile],
     cancel: Arc<AtomicBool>,
-    reporter: &mut ProgressReporter<'_>,
+    reporter: &mut ProgressReporter,
 ) -> Result<DownloadSummary, String> {
     if files.is_empty() {
         return Ok(DownloadSummary {
@@ -3140,7 +3602,19 @@ fn safe_destination(game_root_canonical: &Path, relative: &str) -> Result<PathBu
     Ok(current)
 }
 
+#[cfg(test)]
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    copy_tree_with_cancel(source, destination, None)
+}
+
+fn copy_tree_with_cancel(
+    source: &Path,
+    destination: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err("整合包操作已取消".to_string());
+    }
     if !source.exists() {
         return Ok(());
     }
@@ -3150,17 +3624,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
         return Ok(());
     }
     if metadata.is_file() {
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("创建备份目录 {} 失败：{error}", parent.display()))?;
-        }
-        fs::copy(source, destination).map_err(|error| {
-            format!(
-                "备份 {} 到 {} 失败：{error}",
-                source.display(),
-                destination.display()
-            )
-        })?;
+        copy_file_for_backup_with_cancel(source, destination, cancel)?;
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -3172,7 +3636,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|error| format!("读取目录 {} 失败：{error}", source.display()))?
     {
         let entry = entry.map_err(|error| format!("遍历备份目录失败：{error}"))?;
-        copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        copy_tree_with_cancel(&entry.path(), &destination.join(entry.file_name()), cancel)?;
     }
     Ok(())
 }
@@ -3318,13 +3782,39 @@ fn join_relative(base: &Path, relative: &str) -> PathBuf {
     path
 }
 
+async fn copy_modpack_file_atomic(
+    source: PathBuf,
+    destination: PathBuf,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    match copy_file_atomic_cancellable(source, destination, cancel.clone()).await {
+        Err(_) if cancel.load(Ordering::SeqCst) => Err("整合包操作已取消".to_string()),
+        result => result,
+    }
+}
+
+async fn discard_uncommitted_update_backup(backup_dir: PathBuf, error: String) -> String {
+    match tokio::task::spawn_blocking(move || {
+        if backup_dir.exists() {
+            fs::remove_dir_all(&backup_dir)?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => error,
+        Ok(Err(cleanup)) => format!("{error}；清理未提交的更新备份失败：{cleanup}"),
+        Err(join) => format!("{error}；清理未提交的更新备份任务异常：{join}"),
+    }
+}
+
 async fn stage_pack_contents(
     manager: &ModpackManager,
     archive_path: &Path,
     parsed: &ParsedArchive,
     staging_dir: &Path,
     cancel: Arc<AtomicBool>,
-    reporter: &mut ProgressReporter<'_>,
+    reporter: &mut ProgressReporter,
 ) -> Result<StagedPackContents, String> {
     let staged_game = staging_dir.join("game");
     if staged_game.exists() {
@@ -3359,7 +3849,7 @@ async fn stage_pack_contents(
             .ok_or_else(|| format!("缺少已下载的整合包文件：{}", file.path))?;
         verify_file_hashes(cached, &file.sha1, &file.sha512, file.size)?;
         let destination = join_relative(&staged_game, &file.path);
-        copy_file_atomic(cached.clone(), destination).await?;
+        copy_modpack_file_atomic(cached.clone(), destination, &cancel).await?;
         records.insert(file.path.clone(), file.to_record());
     }
 
@@ -3370,8 +3860,20 @@ async fn stage_pack_contents(
         parsed.manifest_files.len() as u64,
         82.0,
     );
-    let override_records =
-        extract_overrides_to_staging(archive_path, parsed, staging_dir, cancel.as_ref())?;
+    let override_archive = archive_path.to_path_buf();
+    let override_parsed = parsed.clone();
+    let override_staging = staging_dir.to_path_buf();
+    let override_cancel = cancel.clone();
+    let override_records = tokio::task::spawn_blocking(move || {
+        extract_overrides_to_staging(
+            &override_archive,
+            &override_parsed,
+            &override_staging,
+            override_cancel.as_ref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("解压整合包 overrides 任务异常：{error}"))??;
     let overrides_root = staging_dir.join("overrides");
     for (path, record) in override_records {
         if cancel.load(Ordering::SeqCst) {
@@ -3380,7 +3882,7 @@ async fn stage_pack_contents(
         let source = join_relative(&overrides_root, &path);
         verify_file_hashes(&source, &record.sha1, &record.sha512, record.size)?;
         let destination = join_relative(&staged_game, &path);
-        copy_file_atomic(source, destination).await?;
+        copy_modpack_file_atomic(source, destination, &cancel).await?;
         records.insert(path, record);
     }
 
@@ -3393,6 +3895,7 @@ async fn stage_pack_contents(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bootstrap_instance(
     app: &AppHandle,
     instances: &InstanceManager,
@@ -3405,7 +3908,7 @@ async fn bootstrap_instance(
     loader: &str,
     loader_version: &str,
     cancel: &Arc<AtomicBool>,
-    reporter: &mut ProgressReporter<'_>,
+    reporter: &mut ProgressReporter,
 ) -> Result<(), String> {
     if cancel.load(Ordering::SeqCst) {
         return Err("整合包操作已取消".to_string());
@@ -3469,7 +3972,7 @@ async fn commit_staged_tree(
     staging_game: &Path,
     game_root_canonical: &Path,
     records: &BTreeMap<String, ManagedFileRecord>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     for (path, record) in records {
         if cancel.load(Ordering::SeqCst) {
@@ -3481,7 +3984,7 @@ async fn commit_staged_tree(
         if destination.is_dir() {
             return Err(format!("整合包文件目标位置是目录：{path}"));
         }
-        copy_file_atomic(source, destination).await?;
+        copy_modpack_file_atomic(source, destination, cancel).await?;
     }
     Ok(())
 }
@@ -3506,6 +4009,7 @@ fn rollback_created_instance(
     delete_result.map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_parsed_pack(
     app: &AppHandle,
     instances: &InstanceManager,
@@ -3514,7 +4018,7 @@ async fn install_parsed_pack(
     forge: &ForgeManager,
     java: &JavaManager,
     manager: &ModpackManager,
-    reporter: &mut ProgressReporter<'_>,
+    reporter: &mut ProgressReporter,
     cancel: Arc<AtomicBool>,
     archive_path: &Path,
     parsed: &ParsedArchive,
@@ -3595,7 +4099,7 @@ async fn install_parsed_pack(
             &staging_dir.join("game"),
             &canonical_root,
             &staged.records,
-            cancel.as_ref(),
+            &cancel,
         )
         .await?;
 
@@ -3682,7 +4186,7 @@ impl ModpackManager {
             let selected = select_mrpack_file(&version)?;
             let archive =
                 download_version_archive(self, &version, operation.cancel.clone()).await?;
-            let parsed = parse_archive_path(&archive.path)?;
+            let parsed = parse_archive_path_async(&archive.path, operation.cancel.clone()).await?;
             let (minecraft_version, loader, _) = index_runtime(&parsed.index)?;
             let mut inspection = inspection_from_parsed(
                 &parsed,
@@ -3716,6 +4220,7 @@ impl ModpackManager {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn install_modrinth_modpack(
         &self,
         app: &AppHandle,
@@ -3754,7 +4259,7 @@ impl ModpackManager {
                 return Err("整合包操作已取消".to_string());
             }
             reporter.update("parsing", "正在校验整合包清单与文件路径…", 0, 1, 11.0);
-            let parsed = parse_archive_path(&archive.path)?;
+            let parsed = parse_archive_path_async(&archive.path, operation.cancel.clone()).await?;
             let (minecraft_version, loader, _) = index_runtime(&parsed.index)?;
             if !version.game_versions.is_empty()
                 && !version
@@ -3818,6 +4323,7 @@ impl ModpackManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn import_modpack_archive(
         &self,
         app: &AppHandle,
@@ -3854,7 +4360,7 @@ impl ModpackManager {
                 1,
                 5.0,
             );
-            let parsed = parse_archive_path(archive_path)?;
+            let parsed = parse_archive_path_async(archive_path, operation.cancel.clone()).await?;
             reporter.set_pack_title(&parsed.index.name);
             let source = ModpackInstallSource {
                 project_id: None,
@@ -4006,21 +4512,21 @@ enum DiskFileState {
     Modified,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum UpdateActionKind {
     Apply { source: PathBuf },
     Remove,
     Preserve,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct UpdateAction {
     path: String,
     kind: UpdateActionKind,
     backup: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct UpdatePlan {
     actions: Vec<UpdateAction>,
     final_records: BTreeMap<String, ManagedFileRecord>,
@@ -4036,6 +4542,31 @@ struct AppliedFileChange {
     destination: PathBuf,
     backup: Option<PathBuf>,
     original_existed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct UpdateJournalTarget {
+    manifest_version_id: String,
+    pack_version_id: String,
+    pack_version_number: String,
+    pack_updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct UpdateJournalChange {
+    path: String,
+    original_existed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct UpdateJournal {
+    schema_version: u32,
+    instance_id: String,
+    target: UpdateJournalTarget,
+    changes: Vec<UpdateJournalChange>,
 }
 
 fn records_match(left: &ManagedFileRecord, right: &ManagedFileRecord) -> bool {
@@ -4281,22 +4812,53 @@ fn copy_file_for_backup(source: &Path, destination: &Path) -> Result<(), String>
     })
 }
 
+fn copy_file_for_backup_with_cancel(
+    source: &Path,
+    destination: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let Some(cancel) = cancel else {
+        return copy_file_for_backup(source, destination);
+    };
+    copy_file_atomic_cancellable_sync(source, destination, cancel).map_err(|error| {
+        if cancel.load(Ordering::SeqCst) {
+            "整合包操作已取消".to_string()
+        } else {
+            format!(
+                "备份文件 {} 到 {} 失败：{error}",
+                source.display(),
+                destination.display()
+            )
+        }
+    })
+}
+
 fn prepare_update_backup(
     instance: &ManagedInstance,
     old_state: &PersistedModpackState,
     plan: &UpdatePlan,
     backup_dir: &Path,
     game_root_canonical: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let game_root = PathBuf::from(&instance.instance_directory).join("game");
-    copy_tree(&game_root.join("saves"), &backup_dir.join("saves"))?;
+    copy_tree_with_cancel(&game_root.join("saves"), &backup_dir.join("saves"), cancel)?;
     let options = game_root.join("options.txt");
     if options.is_file() {
-        copy_file_for_backup(&options, &backup_dir.join("options.txt"))?;
+        copy_file_for_backup_with_cancel(&options, &backup_dir.join("options.txt"), cancel)?;
     }
     let state_file = state_path(instance);
-    if state_file.is_file() {
-        copy_file_for_backup(&state_file, &backup_dir.join("state.json"))?;
+    if !state_file.is_file() {
+        return Err(format!("无法备份整合包状态文件：{}", state_file.display()));
+    }
+    copy_file_for_backup_with_cancel(&state_file, &backup_dir.join("state.json"), cancel)?;
+    let instance_config = PathBuf::from(&instance.instance_directory).join("instance.json");
+    if !instance_config.is_file() {
+        return Err(format!("无法备份实例配置：{}", instance_config.display()));
+    }
+    copy_file_for_backup_with_cancel(&instance_config, &backup_dir.join("instance.json"), cancel)?;
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err("整合包操作已取消".to_string());
     }
     write_atomic_json(
         &backup_dir.join("backup.json"),
@@ -4327,9 +4889,377 @@ fn prepare_update_backup(
             continue;
         }
         let destination = join_relative(&backup_dir.join("files"), &action.path);
-        copy_file_for_backup(&source, &destination)?;
+        copy_file_for_backup_with_cancel(&source, &destination, cancel)?;
     }
     Ok(())
+}
+
+fn update_journal_path(backup_dir: &Path) -> PathBuf {
+    backup_dir.join(UPDATE_JOURNAL_FILE)
+}
+
+fn validate_update_journal_text(value: &str, label: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.chars().count() > 128 || value.chars().any(char::is_control)
+    {
+        return Err(format!("{label}无效"));
+    }
+    Ok(())
+}
+
+fn validate_update_journal(journal: &UpdateJournal, instance_id: &str) -> Result<(), String> {
+    if journal.schema_version != UPDATE_JOURNAL_SCHEMA_VERSION {
+        return Err(format!(
+            "更新恢复日志版本不受支持：{}",
+            journal.schema_version
+        ));
+    }
+    if journal.instance_id != instance_id {
+        return Err("更新恢复日志所属实例与当前目录不一致".to_string());
+    }
+    validate_update_journal_text(
+        &journal.target.manifest_version_id,
+        "更新恢复日志的 manifest versionId ",
+    )?;
+    validate_update_journal_text(
+        &journal.target.pack_version_id,
+        "更新恢复日志的目标版本 ID ",
+    )?;
+    validate_update_journal_text(
+        &journal.target.pack_version_number,
+        "更新恢复日志的目标版本号 ",
+    )?;
+    if journal.target.pack_updated_at == 0 {
+        return Err("更新恢复日志缺少目标更新时间".to_string());
+    }
+    let mut seen = HashSet::new();
+    for change in &journal.changes {
+        validate_relative_path(&change.path, "更新恢复日志路径")?;
+        if !seen.insert(change.path.to_ascii_lowercase()) {
+            return Err(format!("更新恢复日志包含重复路径：{}", change.path));
+        }
+    }
+    Ok(())
+}
+
+fn validate_recovery_backup_file(
+    backup_dir: &Path,
+    backup_path: &Path,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let metadata = fs::symlink_metadata(backup_path)
+        .map_err(|error| format!("读取{label} {} 失败：{error}", backup_path.display()))?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(format!("{label}不是普通文件：{}", backup_path.display()));
+    }
+    let backup_root = backup_dir
+        .canonicalize()
+        .map_err(|error| format!("解析更新备份目录 {} 失败：{error}", backup_dir.display()))?;
+    let canonical = backup_path
+        .canonicalize()
+        .map_err(|error| format!("解析{label} {} 失败：{error}", backup_path.display()))?;
+    if !canonical.starts_with(&backup_root) {
+        return Err(format!(
+            "{label}越出更新备份目录：{}",
+            backup_path.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+fn write_update_journal(
+    instance: &ManagedInstance,
+    plan: &UpdatePlan,
+    backup_dir: &Path,
+    game_root_canonical: &Path,
+    target: UpdateJournalTarget,
+) -> Result<PathBuf, String> {
+    let mut changes = Vec::new();
+    let mut seen = HashSet::new();
+    for action in &plan.actions {
+        if matches!(&action.kind, UpdateActionKind::Preserve) {
+            continue;
+        }
+        let destination = safe_destination(game_root_canonical, &action.path)?;
+        if !seen.insert(action.path.to_ascii_lowercase()) {
+            return Err(format!("更新计划包含重复变更路径：{}", action.path));
+        }
+        let original_existed = match fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.file_type().is_file() => true,
+            Ok(_) => {
+                return Err(format!("待更新路径不是普通文件：{}", destination.display()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(format!(
+                    "读取待更新路径 {} 失败：{error}",
+                    destination.display()
+                ));
+            }
+        };
+        if original_existed {
+            if !action.backup {
+                return Err(format!(
+                    "缺少待覆盖文件的更新备份：{}",
+                    destination.display()
+                ));
+            }
+            let backup_file = join_relative(&backup_dir.join("files"), &action.path);
+            validate_recovery_backup_file(backup_dir, &backup_file, "更新备份文件")?;
+        }
+        changes.push(UpdateJournalChange {
+            path: action.path.clone(),
+            original_existed,
+        });
+    }
+    let journal = UpdateJournal {
+        schema_version: UPDATE_JOURNAL_SCHEMA_VERSION,
+        instance_id: instance.id.clone(),
+        target,
+        changes,
+    };
+    validate_update_journal(&journal, &instance.id)?;
+    let path = update_journal_path(backup_dir);
+    write_atomic_json(&path, &journal)?;
+    Ok(path)
+}
+
+fn prepare_update_backup_and_journal(
+    instance: &ManagedInstance,
+    old_state: &PersistedModpackState,
+    plan: &UpdatePlan,
+    backup_dir: &Path,
+    game_root_canonical: &Path,
+    target: UpdateJournalTarget,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    prepare_update_backup(
+        instance,
+        old_state,
+        plan,
+        backup_dir,
+        game_root_canonical,
+        Some(cancel),
+    )?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("整合包操作已取消".to_string());
+    }
+    write_update_journal(instance, plan, backup_dir, game_root_canonical, target)
+}
+
+fn read_update_journal(path: &Path) -> Result<UpdateJournal, String> {
+    let bytes = fs::read(path)
+        .map_err(|error| format!("读取更新恢复日志 {} 失败：{error}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("更新恢复日志损坏，已保留 {}：{error}", path.display()))
+}
+
+fn update_backup_dirs(instance: &ManagedInstance) -> Result<Vec<PathBuf>, String> {
+    let backups_root = PathBuf::from(&instance.instance_directory).join("backups");
+    let entries = match fs::read_dir(&backups_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "读取更新备份目录 {} 失败：{error}",
+                backups_root.display()
+            ));
+        }
+    };
+    let mut directories = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("遍历更新备份目录失败：{error}"))?;
+        if !entry.file_name().to_string_lossy().starts_with("modpack-") {
+            continue;
+        }
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return Err(format!(
+                    "读取更新备份目录项 {} 失败：{error}",
+                    entry.path().display()
+                ));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            directories.push(entry.path());
+        }
+    }
+    directories.sort();
+    Ok(directories)
+}
+
+fn ensure_no_pending_update_journal(instance: &ManagedInstance) -> Result<(), String> {
+    let pending = update_backup_dirs(instance)?
+        .into_iter()
+        .map(|directory| update_journal_path(&directory))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    if pending.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "检测到尚未结算的整合包更新恢复日志，已停止新的更新以保护实例数据：{}",
+            pending
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、")
+        ))
+    }
+}
+
+fn update_target_committed(instance: &ManagedInstance, target: &UpdateJournalTarget) -> bool {
+    match load_persisted_state(instance) {
+        Ok(Some(state)) => {
+            state.manifest_version_id == target.manifest_version_id
+                && state.pack.version_id.as_deref() == Some(target.pack_version_id.as_str())
+                && state.pack.version_number == target.pack_version_number
+                && state.pack.updated_at == target.pack_updated_at
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
+fn rollback_update_journal(
+    instance: &ManagedInstance,
+    backup_dir: &Path,
+    journal: &UpdateJournal,
+) -> Result<(), String> {
+    let game_root_absolute = game_root(instance);
+    fs::create_dir_all(&game_root_absolute).map_err(|error| {
+        format!(
+            "创建实例游戏目录 {} 失败：{error}",
+            game_root_absolute.display()
+        )
+    })?;
+    let game_root_canonical = game_root_absolute.canonicalize().map_err(|error| {
+        format!(
+            "解析实例游戏目录 {} 失败：{error}",
+            game_root_absolute.display()
+        )
+    })?;
+    for change in journal.changes.iter().rev() {
+        let destination = safe_destination(&game_root_canonical, &change.path)?;
+        if change.original_existed {
+            let backup_file = join_relative(&backup_dir.join("files"), &change.path);
+            let source = validate_recovery_backup_file(backup_dir, &backup_file, "更新回滚备份")?;
+            copy_file_atomic_sync(&source, &destination)?;
+        } else {
+            match fs::symlink_metadata(&destination) {
+                Ok(metadata)
+                    if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+                {
+                    fs::remove_file(&destination).map_err(|error| {
+                        format!("删除更新新增文件 {} 失败：{error}", destination.display())
+                    })?;
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "更新新增路径已不是普通文件，拒绝自动清理：{}",
+                        destination.display()
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "读取更新新增文件 {} 失败：{error}",
+                        destination.display()
+                    ));
+                }
+            }
+        }
+    }
+    let backup_state = validate_recovery_backup_file(
+        backup_dir,
+        &backup_dir.join("state.json"),
+        "整合包状态备份",
+    )?;
+    copy_file_atomic_sync(&backup_state, &game_root_canonical.join(STATE_FILE))?;
+    let backup_instance = validate_recovery_backup_file(
+        backup_dir,
+        &backup_dir.join("instance.json"),
+        "实例配置备份",
+    )?;
+    let instance_directory = PathBuf::from(&instance.instance_directory)
+        .canonicalize()
+        .map_err(|error| format!("解析实例目录 {} 失败：{error}", instance.instance_directory))?;
+    copy_file_atomic_sync(&backup_instance, &instance_directory.join("instance.json"))?;
+    Ok(())
+}
+
+fn remove_update_journal(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("删除更新恢复日志 {} 失败：{error}", path.display())),
+    }
+}
+
+fn recover_update_journal(
+    instance: &ManagedInstance,
+    backup_dir: &Path,
+    journal_path: &Path,
+) -> Result<(), String> {
+    let journal = read_update_journal(journal_path)?;
+    validate_update_journal(&journal, &instance.id)?;
+    if !update_target_committed(instance, &journal.target) {
+        rollback_update_journal(instance, backup_dir, &journal)?;
+    }
+    remove_update_journal(journal_path)
+}
+
+fn recover_instance_update_journals(instance: &ManagedInstance) -> Result<usize, String> {
+    let mut recovered = 0;
+    let mut errors = Vec::new();
+    for backup_dir in update_backup_dirs(instance)? {
+        let journal_path = update_journal_path(&backup_dir);
+        match fs::symlink_metadata(&journal_path) {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
+                match recover_update_journal(instance, &backup_dir, &journal_path) {
+                    Ok(()) => recovered += 1,
+                    Err(error) => {
+                        errors.push(format!("{}：{error}", journal_path.display()));
+                    }
+                }
+            }
+            Ok(_) => errors.push(format!(
+                "更新恢复日志路径不是普通文件，已保留：{}",
+                journal_path.display()
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => errors.push(format!(
+                "读取更新恢复日志 {} 状态失败：{error}",
+                journal_path.display()
+            )),
+        }
+    }
+    if errors.is_empty() {
+        Ok(recovered)
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+pub fn recover_pending_update_journals(instances: &InstanceManager) -> Vec<String> {
+    let state = match instances.launcher_state() {
+        Ok(state) => state,
+        Err(error) => return vec![format!("无法读取实例库以恢复整合包更新：{error}")],
+    };
+    let mut issues = Vec::new();
+    for instance in state.instances {
+        if let Err(error) = recover_instance_update_journals(&instance) {
+            issues.push(format!(
+                "实例「{}」({}) 的整合包更新恢复未完成：{error}",
+                instance.name, instance.id
+            ));
+        }
+    }
+    issues
 }
 
 fn rollback_applied_changes(changes: &[AppliedFileChange]) -> Result<(), String> {
@@ -4338,10 +5268,7 @@ fn rollback_applied_changes(changes: &[AppliedFileChange]) -> Result<(), String>
         let result = if change.original_existed {
             match change.backup.as_deref() {
                 Some(backup) if backup.is_file() => {
-                    if change.destination.is_file() {
-                        let _ = fs::remove_file(&change.destination);
-                    }
-                    copy_file_for_backup(backup, &change.destination)
+                    copy_file_atomic_sync(backup, &change.destination)
                 }
                 _ => Err(format!(
                     "缺少回滚备份文件：{}",
@@ -4373,7 +5300,7 @@ async fn apply_update_plan(
     game_root_canonical: &Path,
     backup_dir: &Path,
     plan: &UpdatePlan,
-    cancel: &AtomicBool,
+    cancel: Arc<AtomicBool>,
 ) -> Result<Vec<AppliedFileChange>, String> {
     let mut applied = Vec::new();
     for action in &plan.actions {
@@ -4407,7 +5334,14 @@ async fn apply_update_plan(
                     backup: backup_path,
                     original_existed,
                 });
-                if let Err(error) = copy_file_atomic(source.clone(), destination).await {
+                if let Err(error) =
+                    copy_file_atomic_cancellable(source.clone(), destination, cancel.clone()).await
+                {
+                    let error = if cancel.load(Ordering::SeqCst) {
+                        "整合包操作已取消".to_string()
+                    } else {
+                        error
+                    };
                     let rollback = rollback_applied_changes(&applied).err();
                     return Err(match rollback {
                         Some(rollback) => format!("{error}；回滚失败：{rollback}"),
@@ -4466,6 +5400,7 @@ impl ModpackManager {
         let instance = instances.resolve_instance(instance_id)?;
         let old_state = load_persisted_state(&instance)?
             .ok_or_else(|| "该实例不是由整合包管理的实例，无法更新".to_string())?;
+        ensure_no_pending_update_journal(&instance)?;
 
         let operation = self.begin_operation()?;
         let mut reporter = ProgressReporter::new(
@@ -4556,7 +5491,8 @@ impl ModpackManager {
                 1,
                 11.0,
             );
-            let parsed = parse_archive_path(&archive.path)?;
+            let parsed =
+                parse_archive_path_async(&archive.path, operation.cancel.clone()).await?;
             let (target_mc, target_loader, target_loader_version) =
                 index_runtime(&parsed.index)?;
             if target_mc != instance.minecraft_version
@@ -4592,6 +5528,18 @@ impl ModpackManager {
                 &staged.records,
                 &mod_manager_paths,
             )?;
+            let target_version_number = if version.version_number.trim().is_empty() {
+                parsed.index.version_id.clone()
+            } else {
+                version.version_number.clone()
+            };
+            let target_updated_at = now_millis();
+            let journal_target = UpdateJournalTarget {
+                manifest_version_id: parsed.index.version_id.clone(),
+                pack_version_id: version.id.clone(),
+                pack_version_number: target_version_number.clone(),
+                pack_updated_at: target_updated_at,
+            };
             reporter.update(
                 "backup",
                 "正在备份存档、配置与受保护文件…",
@@ -4600,13 +5548,38 @@ impl ModpackManager {
                 84.0,
             );
             let backup_dir = create_update_backup_dir(&instance)?;
-            prepare_update_backup(
-                &instance,
-                &old_state,
-                &plan,
-                &backup_dir,
-                &canonical_root,
-            )?;
+            let prepare_instance = instance.clone();
+            let prepare_state = old_state.clone();
+            let prepare_plan = plan.clone();
+            let prepare_backup_dir = backup_dir.clone();
+            let prepare_root = canonical_root.clone();
+            let prepare_cancel = operation.cancel.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                prepare_update_backup_and_journal(
+                    &prepare_instance,
+                    &prepare_state,
+                    &prepare_plan,
+                    &prepare_backup_dir,
+                    &prepare_root,
+                    journal_target,
+                    prepare_cancel.as_ref(),
+                )
+            })
+            .await;
+            let journal_path = match prepared {
+                Ok(Ok(path)) => path,
+                Ok(Err(error)) => {
+                    return Err(
+                        discard_uncommitted_update_backup(backup_dir.clone(), error).await,
+                    );
+                }
+                Err(join) => {
+                    let error = format!("准备更新备份任务异常：{join}");
+                    return Err(
+                        discard_uncommitted_update_backup(backup_dir.clone(), error).await,
+                    );
+                }
+            };
             reporter.update(
                 "applying",
                 format!(
@@ -4621,7 +5594,7 @@ impl ModpackManager {
                 &canonical_root,
                 &backup_dir,
                 &plan,
-                operation.cancel.as_ref(),
+                operation.cancel.clone(),
             )
             .await?;
 
@@ -4652,12 +5625,13 @@ impl ModpackManager {
                         .await
                 } else {
                     loaders
-                        .install(
+                        .install_with_cancel(
                             app,
                             instances,
                             vanilla,
                             instance_id,
                             Some(&target_loader_version),
+                            operation.cancel.clone(),
                         )
                         .await
                 };
@@ -4681,22 +5655,17 @@ impl ModpackManager {
                 }
             }
 
-            let now = now_millis();
             let total_bytes = plan
                 .final_records
                 .values()
                 .fold(0_u64, |total, record| total.saturating_add(record.size));
             let mut updated_pack = old_state.pack.clone();
             updated_pack.version_id = Some(version.id.clone());
-            updated_pack.version_number = if version.version_number.trim().is_empty() {
-                parsed.index.version_id.clone()
-            } else {
-                version.version_number.clone()
-            };
+            updated_pack.version_number = target_version_number;
             updated_pack.minecraft_version = target_mc;
             updated_pack.loader = target_loader.clone();
             updated_pack.loader_version = target_loader_version.clone();
-            updated_pack.updated_at = now;
+            updated_pack.updated_at = target_updated_at;
             updated_pack.file_count = plan.final_records.len();
             updated_pack.total_bytes = total_bytes;
             let new_state = PersistedModpackState {
@@ -4730,10 +5699,10 @@ impl ModpackManager {
                     }
                 }
                 let backup_state = backup_dir.join("state.json");
-                if backup_state.is_file() {
-                    if let Err(restore) = copy_file_for_backup(&backup_state, &state_path(&instance)) {
-                        rollback_errors.push(restore);
-                    }
+                if let Err(restore) =
+                    copy_file_atomic_sync(&backup_state, &state_path(&instance))
+                {
+                    rollback_errors.push(restore);
                 }
                 let rollback_suffix = if rollback_errors.is_empty() {
                     String::new()
@@ -4746,8 +5715,14 @@ impl ModpackManager {
                 ));
             }
 
+            let journal_cleanup_error = remove_update_journal(&journal_path).err();
             let mut warnings = staged.warnings;
             warnings.extend(plan.warnings);
+            if let Some(error) = journal_cleanup_error {
+                warnings.push(format!(
+                    "更新已完成，但恢复日志未能立即清理，将在下次启动时自动结算：{error}"
+                ));
+            }
             warnings.sort();
             warnings.dedup();
             Ok(ModpackUpdateResult {
@@ -4772,6 +5747,12 @@ impl ModpackManager {
                 Ok(result)
             }
             Err(error) => {
+                let error = match recover_instance_update_journals(&instance) {
+                    Ok(_) => error,
+                    Err(recovery_error) => {
+                        format!("{error}；更新恢复尚未结算，恢复日志已保留：{recovery_error}")
+                    }
+                };
                 reporter.fail(&error);
                 self.finish_operation(&operation.job_id);
                 Err(error)
@@ -4987,6 +5968,7 @@ fn add_export_manifest(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_export_directory(
     root: &Path,
     directory: &Path,
@@ -5094,12 +6076,12 @@ fn scan_export_directory(
     Ok(())
 }
 
-async fn export_pack_core(
+fn export_pack_core_blocking(
     instance: &ManagedInstance,
     state: Option<&PersistedModpackState>,
     destination_path: &str,
     cancel: Arc<AtomicBool>,
-    mut reporter: Option<&mut ProgressReporter<'_>>,
+    mut reporter: Option<&mut ProgressReporter>,
 ) -> Result<ModpackExportResult, String> {
     let destination = normalize_export_destination(destination_path)?;
     let parent = destination
@@ -5170,7 +6152,7 @@ async fn export_pack_core(
                 push_export_warning(&mut warnings, format!("非普通文件已跳过：{path}"));
                 continue;
             }
-            let (sha1, sha512, size) = file_hashes(&source)?;
+            let (sha1, sha512, size) = file_hashes_cancellable(&source, Some(cancel.as_ref()))?;
             if size > MAX_FILE_BYTES {
                 push_export_warning(&mut warnings, format!("文件过大，已跳过：{path}"));
                 continue;
@@ -5258,7 +6240,7 @@ async fn export_pack_core(
                 );
                 continue;
             }
-            let (sha1, sha512, size) = file_hashes(&source)?;
+            let (sha1, sha512, size) = file_hashes_cancellable(&source, Some(cancel.as_ref()))?;
             if size > MAX_FILE_BYTES {
                 push_export_warning(&mut warnings, format!("Mod 文件过大，已跳过：{relative}"));
                 continue;
@@ -5381,7 +6363,7 @@ async fn export_pack_core(
         std::process::id(),
         now_millis()
     ));
-    let result: Result<(), String> = async {
+    let result: Result<(), String> = (|| {
         let file =
             File::create(&temp_path).map_err(|error| format!("创建临时导出文件失败：{error}"))?;
         let mut writer = ZipWriter::new(file);
@@ -5425,8 +6407,7 @@ async fn export_pack_core(
         file.sync_all()
             .map_err(|error| format!("同步 .mrpack 文件失败：{error}"))?;
         Ok(())
-    }
-    .await;
+    })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
@@ -5493,20 +6474,31 @@ impl ModpackManager {
             1,
             2.0,
         );
-        let outcome = export_pack_core(
-            &instance,
-            state.as_ref(),
-            destination_path,
-            operation.cancel.clone(),
-            Some(&mut reporter),
-        )
-        .await;
+        let export_instance = instance.clone();
+        let export_state = state.clone();
+        let export_destination = destination_path.to_string();
+        let export_cancel = operation.cancel.clone();
+        let mut export_reporter = reporter.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            export_pack_core_blocking(
+                &export_instance,
+                export_state.as_ref(),
+                &export_destination,
+                export_cancel,
+                Some(&mut export_reporter),
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("导出整合包任务异常：{error}")));
         match outcome {
             Ok(result) => {
-                reporter.complete(format!(
-                    "整合包已导出为 {} · {} 个文件",
-                    result.file_name, result.files
-                ));
+                reporter.complete_with_total(
+                    format!(
+                        "整合包已导出为 {} · {} 个文件",
+                        result.file_name, result.files
+                    ),
+                    result.files as u64,
+                );
                 self.finish_operation(&operation.job_id);
                 Ok(result)
             }

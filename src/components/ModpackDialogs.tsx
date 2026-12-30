@@ -55,6 +55,16 @@ import {
   modpackVersionTypeLabels,
 } from "./ModpackShared";
 
+function useCancellingWhileBusy(busy: boolean) {
+  const [cancelling, setCancelling] = useState(false);
+
+  useEffect(() => {
+    if (!busy) setCancelling(false);
+  }, [busy]);
+
+  return [cancelling, setCancelling] as const;
+}
+
 interface ModpackDetailDialogProps {
   projectId: string;
   progress: ModpackInstallSnapshot | null;
@@ -88,7 +98,7 @@ export function ModpackDetailDialog({
   const [instanceName, setInstanceName] = useState("");
   const [installBusy, setInstallBusy] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
-  const [cancelling, setCancelling] = useState(false);
+  const [cancelling, setCancelling] = useCancellingWhileBusy(installBusy);
 
   useEffect(() => {
     let cancelled = false;
@@ -239,6 +249,7 @@ export function ModpackDetailDialog({
 
     setInstallBusy(true);
     setInstallError(null);
+    setCancelling(false);
     onResetProgress();
     try {
       const result = await installModrinthModpack(
@@ -773,7 +784,7 @@ export function ModpackImportDialog({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [cancelling, setCancelling] = useState(false);
+  const [cancelling, setCancelling] = useCancellingWhileBusy(busy);
   const supported = isSupportedLoader(inspection.loader);
   const activeProgress =
     progress?.operation === "import" ? progress : null;
@@ -804,6 +815,7 @@ export function ModpackImportDialog({
     }
     setBusy(true);
     setError(null);
+    setCancelling(false);
     onResetProgress();
     try {
       const result = await importModpackArchive(path, trimmedName);
@@ -1070,7 +1082,7 @@ export function ModpackUpdateDialog({
 }: ModpackUpdateDialogProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [cancelling, setCancelling] = useState(false);
+  const [cancelling, setCancelling] = useCancellingWhileBusy(busy);
   const activeProgress =
     progress?.operation === "update" &&
     (progress.instanceId === null || progress.instanceId === pack.instanceId)
@@ -1093,6 +1105,7 @@ export function ModpackUpdateDialog({
     if (busy || isRunning || !info.latestVersionId) return;
     setBusy(true);
     setError(null);
+    setCancelling(false);
     onResetProgress();
     try {
       const result = await updateModpack(

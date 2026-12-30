@@ -295,7 +295,7 @@ impl ModrinthManager {
             })
             .map(map_version)
             .collect::<Result<Vec<_>, _>>()?;
-        versions.retain(|version| version_environment_is_client(&version));
+        versions.retain(version_environment_is_client);
         Ok(versions)
     }
 
@@ -1177,10 +1177,10 @@ impl ModrinthManager {
         let control = DownloadControl::new(Arc::new(AtomicBool::new(false)));
         let mut downloaded_files: HashMap<String, PathBuf> = HashMap::new();
         let mut entry_metadata: HashMap<String, ModJarMetadata> = HashMap::new();
-        let mut current = 0_u64;
         let total = resolved.entries.len().max(1) as u64;
 
-        for entry in &resolved.entries {
+        for (index, entry) in resolved.entries.iter().enumerate() {
+            let current = index as u64;
             reporter.update(
                 "verifying",
                 format!("正在处理「{}」…", entry.project.title),
@@ -1272,7 +1272,6 @@ impl ModrinthManager {
                     entry.project.title
                 ));
             }
-            current += 1;
         }
 
         let _guard = self

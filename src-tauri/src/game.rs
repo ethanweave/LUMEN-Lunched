@@ -106,7 +106,7 @@ impl GameIdentity {
     fn redaction_secrets(&self) -> Vec<String> {
         let mut secrets = vec![self.access_token.clone(), self.legacy_session()];
         secrets.retain(|value| !value.is_empty());
-        secrets.sort_by(|left, right| right.len().cmp(&left.len()));
+        secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
         secrets
     }
 }
@@ -972,7 +972,7 @@ fn prepare_log_storage(storage_root: &Path, current_log: &Path) {
             .collect::<Vec<_>>(),
         Err(_) => Vec::new(),
     };
-    files.sort_by(|left, right| right.0.cmp(&left.0));
+    files.sort_by_key(|item| std::cmp::Reverse(item.0));
     for (_, path) in files.into_iter().skip(MAX_RETAINED_LOG_FILES) {
         let _ = fs::remove_file(path);
     }
@@ -1301,6 +1301,7 @@ fn settle_abandoned_session(
     record.snapshot.diagnosis = Some(diagnosis);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diagnose_terminal_session(
     status: &str,
     exit_code: Option<i32>,
@@ -1470,7 +1471,7 @@ fn collect_crash_artifacts(
     let cutoff = started_at.saturating_sub(CRASH_TIMESTAMP_GRACE_MS);
     let crash_source = game_directory.join(CRASH_REPORTS_DIRECTORY);
     let mut crash_files = collect_fresh_files(&crash_source, cutoff, true);
-    crash_files.sort_by(|left, right| right.0.cmp(&left.0));
+    crash_files.sort_by_key(|item| std::cmp::Reverse(item.0));
     crash_files.truncate(MAX_ARCHIVED_CRASH_REPORTS);
 
     let crash_destination = archive_directory.join(CRASH_REPORTS_DIRECTORY);
@@ -1862,7 +1863,7 @@ async fn verify_plan_tasks(
 ) -> Result<Vec<FileTask>, String> {
     let tasks = plan.tasks.clone();
     let total_tasks = tasks.len().max(1) as f64;
-    let report_interval = ((tasks.len() / 20).max(1)) as usize;
+    let report_interval = (tasks.len() / 20).max(1);
     let mut completed_tasks = 0_usize;
     let mut last_reported = 0_usize;
     let mut failed = Vec::new();
@@ -2366,7 +2367,7 @@ fn build_resource_checks(
 
 fn verify_resources(checks: &[(PathBuf, String)]) -> Result<(), String> {
     for (destination, expected_hash) in checks {
-        verify_file(&destination, expected_hash, 0, "旧版资源文件")?;
+        verify_file(destination, expected_hash, 0, "旧版资源文件")?;
     }
     Ok(())
 }
@@ -2648,7 +2649,7 @@ fn build_jvm_arguments(
     logging_config: Option<&LoggingConfig>,
 ) -> Result<Vec<String>, String> {
     let mut arguments = Vec::new();
-    let minimum_memory = memory_mb.min(1024).max(64);
+    let minimum_memory = memory_mb.clamp(64, 1024);
     arguments.push(format!("-Xms{minimum_memory}M"));
     arguments.push(format!("-Xmx{memory_mb}M"));
 
@@ -4843,7 +4844,7 @@ mod tests {
             None,
             job_id,
             &fixture.instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .expect("valid installation");
@@ -4875,7 +4876,7 @@ mod tests {
             None,
             job_id,
             &fixture.instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .expect("launch preparation should repair missing and corrupted files");
@@ -4911,7 +4912,7 @@ mod tests {
             None,
             "game-root-file-test",
             &fixture.instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .expect("file-blocked native and legacy resource roots should be rebuilt");
@@ -4940,7 +4941,7 @@ mod tests {
             None,
             "game-loader-test",
             &loader_instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .err()
@@ -4971,7 +4972,7 @@ mod tests {
             None,
             "game-loader-test",
             &loader_instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .expect("Fabric launch profile should load");
@@ -5053,7 +5054,7 @@ mod tests {
             None,
             "game-forge-test",
             &forge_instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .expect("Forge launch profile should load with offline Forge client library");
@@ -5089,7 +5090,7 @@ mod tests {
             None,
             "game-forge-test",
             &forge_instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .err()
@@ -5208,7 +5209,7 @@ mod tests {
             None,
             "game-virtual-test",
             &fixture.instance,
-            &[fixture.token.clone()],
+            std::slice::from_ref(&fixture.token),
         )
         .await
         .expect("virtual resources should be repaired");
@@ -5284,16 +5285,20 @@ mod tests {
         .expect("spawn test process");
         assert_eq!(running.status, "running");
         let terminal = loop {
-            let state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(snapshot) = state.snapshot.clone() {
-                if !is_active_status(&snapshot.status) {
-                    break snapshot;
-                }
+            let terminal = {
+                let state = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state
+                    .snapshot
+                    .as_ref()
+                    .filter(|snapshot| !is_active_status(&snapshot.status))
+                    .cloned()
+            };
+            if let Some(snapshot) = terminal {
+                break snapshot;
             }
-            drop(state);
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         assert_eq!(terminal.status, "abnormal_exit");
@@ -5354,16 +5359,20 @@ mod tests {
         .await
         .expect("spawn normal process");
         let normal = loop {
-            let state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(snapshot) = state.snapshot.clone() {
-                if !is_active_status(&snapshot.status) {
-                    break snapshot;
-                }
+            let normal = {
+                let state = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state
+                    .snapshot
+                    .as_ref()
+                    .filter(|snapshot| !is_active_status(&snapshot.status))
+                    .cloned()
+            };
+            if let Some(snapshot) = normal {
+                break snapshot;
             }
-            drop(state);
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         assert_eq!(normal.status, "normal_exit");
@@ -5395,16 +5404,20 @@ mod tests {
         .expect("spawn stoppable process");
         assert!(manager.stop().expect("request stop"));
         let stopped = loop {
-            let state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(snapshot) = state.snapshot.clone() {
-                if !is_active_status(&snapshot.status) {
-                    break snapshot;
-                }
+            let stopped = {
+                let state = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state
+                    .snapshot
+                    .as_ref()
+                    .filter(|snapshot| !is_active_status(&snapshot.status))
+                    .cloned()
+            };
+            if let Some(snapshot) = stopped {
+                break snapshot;
             }
-            drop(state);
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         assert_eq!(stopped.status, "stopped");
@@ -5690,6 +5703,9 @@ mod tests {
         let runtime = manager
             .reserve_runtime_operation("删除 Java Runtime")
             .expect("reserve runtime maintenance");
+        assert!(manager
+            .reserve_runtime_operation("安装 Java Runtime")
+            .is_err());
         assert!(manager
             .begin_launch_without_events(&instances, &first)
             .is_err());

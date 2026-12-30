@@ -176,7 +176,20 @@ impl VanillaManager {
         instance_id: &str,
         version_id: &str,
     ) -> Result<InstallResult, String> {
-        self.install_inner(Some(app), instances, instance_id, version_id)
+        self.install_inner(Some(app), instances, instance_id, version_id, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_with_cancel(
+        &self,
+        app: &AppHandle,
+        instances: &InstanceManager,
+        instance_id: &str,
+        version_id: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<InstallResult, String> {
+        self.install_inner(Some(app), instances, instance_id, version_id, Some(cancel))
             .await
     }
 
@@ -187,21 +200,35 @@ impl VanillaManager {
         instance_id: &str,
         version_id: &str,
     ) -> Result<InstallResult, String> {
-        self.install_inner(None, instances, instance_id, version_id)
+        self.install_inner(None, instances, instance_id, version_id, None)
             .await
     }
 
+    #[allow(dead_code)]
+    pub(crate) async fn install_without_events_and_cancel(
+        &self,
+        instances: &InstanceManager,
+        instance_id: &str,
+        version_id: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<InstallResult, String> {
+        self.install_inner(None, instances, instance_id, version_id, Some(cancel))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn install_inner(
         &self,
         app: Option<&AppHandle>,
         instances: &InstanceManager,
         instance_id: &str,
         version_id: &str,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<InstallResult, String> {
         let version_id = validate_version_id(version_id)?;
         let instance = instances.resolve_instance(instance_id)?;
         let job_id = format!("vanilla-{}-{}", now_millis(), std::process::id());
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let initial = InstallJobSnapshot {
             job_id: job_id.clone(),
             instance_id: instance.id.clone(),
@@ -1112,6 +1139,8 @@ fn path_string(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instances::InstanceInput;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn cancelled_native_extraction_removes_staging_directory() {
@@ -1132,6 +1161,56 @@ mod tests {
             !staging.exists(),
             "cancelled extraction kept its staging directory"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cancelled_install_clears_active_job_and_allows_retry() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-vanilla-cancel-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let instances = InstanceManager::new(root.clone());
+        let manager = VanillaManager::new(root.clone());
+        let created = instances
+            .create_instance(InstanceInput {
+                name: "Vanilla Cancel Test".to_string(),
+                minecraft_version: "1.21.1".to_string(),
+                memory_mb: 2048,
+                java_path: String::new(),
+                mod_loader: "vanilla".to_string(),
+                mod_loader_version: String::new(),
+            })
+            .unwrap();
+        let instance_id = created.instances[0].id.clone();
+
+        for _ in 0..2 {
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                manager.install_without_events_and_cancel(
+                    &instances,
+                    &instance_id,
+                    "1.21.1",
+                    Arc::new(AtomicBool::new(true)),
+                ),
+            )
+            .await
+            .expect("a pre-cancelled install must return immediately")
+            .unwrap_err();
+
+            assert_eq!(error, CANCELLED_MESSAGE);
+            assert!(manager
+                .instance_state(&created.instances[0])
+                .unwrap()
+                .active_job
+                .is_none());
+            assert!(!manager.cancel_install());
+        }
+
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -128,12 +128,10 @@ pub fn sha1_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub fn sha1_file_async(path: PathBuf) -> impl std::future::Future<Output = Result<String, String>> {
-    async move {
-        tokio::task::spawn_blocking(move || sha1_file(&path))
-            .await
-            .map_err(join_error)?
-    }
+pub async fn sha1_file_async(path: PathBuf) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || sha1_file(&path))
+        .await
+        .map_err(join_error)?
 }
 
 pub fn file_matches(path: &Path, expected_sha1: &str) -> bool {
@@ -826,19 +824,80 @@ where
     Ok(extracted)
 }
 
+fn copy_file_atomic_impl(
+    source: &Path,
+    destination: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    ensure_parent(destination)?;
+    let temp = staged_file_path(destination, "tmp");
+    let copy_result = if let Some(cancel) = cancel {
+        (|| -> Result<(), String> {
+            let mut input = File::open(source)
+                .map_err(|error| format!("打开 {} 失败：{error}", source.display()))?;
+            let mut output = File::create(&temp)
+                .map_err(|error| format!("创建 {} 失败：{error}", temp.display()))?;
+            let mut buffer = vec![0_u8; 1024 * 1024];
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("操作已取消".to_string());
+                }
+                let read = input
+                    .read(&mut buffer)
+                    .map_err(|error| format!("读取 {} 失败：{error}", source.display()))?;
+                if read == 0 {
+                    break;
+                }
+                output
+                    .write_all(&buffer[..read])
+                    .map_err(|error| format!("写入 {} 失败：{error}", temp.display()))?;
+            }
+            output
+                .flush()
+                .map_err(|error| format!("刷新 {} 失败：{error}", temp.display()))?;
+            Ok(())
+        })()
+    } else {
+        fs::copy(source, &temp)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    if let Err(error) = copy_result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "复制 {} 到 {} 失败：{error}",
+            source.display(),
+            destination.display()
+        ));
+    }
+    commit_staged_file(&temp, destination)
+}
+
+pub(crate) fn copy_file_atomic_sync(source: &Path, destination: &Path) -> Result<(), String> {
+    copy_file_atomic_impl(source, destination, None)
+}
+
+pub(crate) fn copy_file_atomic_cancellable_sync(
+    source: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    copy_file_atomic_impl(source, destination, Some(cancel))
+}
+
 pub async fn copy_file_atomic(source: PathBuf, destination: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || copy_file_atomic_sync(&source, &destination))
+        .await
+        .map_err(join_error)?
+}
+
+pub(crate) async fn copy_file_atomic_cancellable(
+    source: PathBuf,
+    destination: PathBuf,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        ensure_parent(&destination)?;
-        let temp = staged_file_path(&destination, "tmp");
-        if let Err(error) = fs::copy(&source, &temp) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!(
-                "复制 {} 到 {} 失败：{error}",
-                source.display(),
-                destination.display()
-            ));
-        }
-        commit_staged_file(&temp, &destination)
+        copy_file_atomic_cancellable_sync(&source, &destination, cancel.as_ref())
     })
     .await
     .map_err(join_error)?

@@ -2254,7 +2254,7 @@ fn normalize_architecture(raw: &str) -> Result<String, String> {
         "amd64" | "x86_64" | "x64" => Ok("x64".to_string()),
         "aarch64" | "arm64" => Ok("arm64".to_string()),
         "x86" | "i386" | "i486" | "i586" | "i686" => Ok("x86".to_string()),
-        other if other.is_empty() => Err("Java Runtime 架构信息为空".to_string()),
+        "" => Err("Java Runtime 架构信息为空".to_string()),
         other => Err(format!("不支持的 Java Runtime 架构：{other}")),
     }
 }

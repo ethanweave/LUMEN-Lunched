@@ -1694,8 +1694,7 @@ mod tests {
             Path::new("instance"),
             &windows_x64(),
         )
-        .err()
-        .expect("unsupported library must not be silently ignored");
+        .expect_err("unsupported library must not be silently ignored");
         assert!(error.contains("example:unsupported:1"), "{error}");
         assert!(error.contains("不支持的 Library"), "{error}");
     }

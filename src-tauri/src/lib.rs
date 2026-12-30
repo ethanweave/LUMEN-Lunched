@@ -30,11 +30,75 @@ use modrinth::{
 };
 use prism_import::{PrismImportResult, PrismInstancePreview};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
 use vanilla::metadata::VanillaManifest;
 use vanilla::{InstallResult, VanillaInstanceState, VanillaManager};
+
+const STARTUP_DIAGNOSTICS_FILE: &str = "diagnostics/startup-diagnostics.jsonl";
+const STARTUP_DIAGNOSTICS_PREVIOUS_FILE: &str = "diagnostics/startup-diagnostics.previous.jsonl";
+const MAX_STARTUP_DIAGNOSTICS_BYTES: u64 = 1024 * 1024;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartupDiagnostic<'a> {
+    timestamp_ms: u64,
+    category: &'a str,
+    message: &'a str,
+}
+
+fn append_startup_diagnostic(data_dir: &Path, category: &str, message: &str) -> Result<(), String> {
+    let diagnostics_path = data_dir.join(STARTUP_DIAGNOSTICS_FILE);
+    let diagnostics_directory = diagnostics_path
+        .parent()
+        .ok_or_else(|| "启动诊断文件缺少父目录".to_string())?;
+    fs::create_dir_all(diagnostics_directory)
+        .map_err(|error| format!("创建启动诊断目录失败：{error}"))?;
+    let should_rotate = fs::metadata(&diagnostics_path)
+        .map(|metadata| metadata.len() >= MAX_STARTUP_DIAGNOSTICS_BYTES)
+        .unwrap_or(false);
+    if should_rotate {
+        let previous_path = data_dir.join(STARTUP_DIAGNOSTICS_PREVIOUS_FILE);
+        match fs::remove_file(&previous_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("移除旧启动诊断备份失败：{error}")),
+        }
+        fs::rename(&diagnostics_path, &previous_path)
+            .map_err(|error| format!("轮转启动诊断文件失败：{error}"))?;
+    }
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let record = StartupDiagnostic {
+        timestamp_ms,
+        category,
+        message,
+    };
+    let line =
+        serde_json::to_vec(&record).map_err(|error| format!("序列化启动诊断失败：{error}"))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&diagnostics_path)
+        .map_err(|error| format!("打开启动诊断文件失败：{error}"))?;
+    file.write_all(&line)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("写入启动诊断文件失败：{error}"))
+}
+
+fn report_startup_issue(data_dir: &Path, label: &str, category: &str, issue: &str) {
+    eprintln!("[LUMEN] {label}：{issue}");
+    if let Err(error) = append_startup_diagnostic(data_dir, category, issue) {
+        eprintln!("[LUMEN] 启动诊断未能落盘：{error}");
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,6 +213,7 @@ async fn import_prism_instance(
     fabric: State<'_, FabricManager>,
     forge: State<'_, ForgeManager>,
     java: State<'_, JavaManager>,
+    game: State<'_, GameManager>,
     path: String,
     instance_name: Option<String>,
     install_environment: bool,
@@ -160,6 +225,7 @@ async fn import_prism_instance(
         &fabric,
         &forge,
         &java,
+        &game,
         path,
         instance_name,
         install_environment,
@@ -363,11 +429,13 @@ fn get_java_runtime_job(java: State<'_, JavaManager>) -> Option<JavaInstallJob> 
 #[tauri::command]
 async fn install_java_runtime(
     java: State<'_, JavaManager>,
+    game: State<'_, GameManager>,
     major_version: u32,
 ) -> Result<ManagedJava, String> {
     if !(8..=99).contains(&major_version) {
         return Err("Java 主版本不受支持，请选择 8 到 99 之间的版本".to_string());
     }
+    let _operation = game.reserve_runtime_operation("安装 Java Runtime")?;
     let version_json = serde_json::json!({
         "javaVersion": { "majorVersion": major_version }
     });
@@ -589,6 +657,7 @@ async fn inspect_modrinth_modpack_version(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn install_modrinth_modpack(
     app: tauri::AppHandle,
     instances: State<'_, InstanceManager>,
@@ -624,6 +693,7 @@ async fn inspect_modpack_archive(path: String) -> Result<ModpackArchiveInspectio
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn import_modpack_archive(
     app: tauri::AppHandle,
     instances: State<'_, InstanceManager>,
@@ -811,7 +881,16 @@ pub fn run() {
         }))
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
-            app.manage(InstanceManager::new(data_dir.clone()));
+            let instance_manager = InstanceManager::new(data_dir.clone());
+            for issue in modpacks::recover_pending_update_journals(&instance_manager) {
+                report_startup_issue(
+                    &data_dir,
+                    "整合包更新恢复异常",
+                    "modpack-update-recovery",
+                    &issue,
+                );
+            }
+            app.manage(instance_manager);
             app.manage(VanillaManager::new(data_dir.clone()));
             app.manage(JavaManager::new(data_dir.clone()));
             let game_manager = GameManager::new(data_dir.clone());
@@ -820,7 +899,16 @@ pub fn run() {
             app.manage(FabricManager::new(data_dir.clone()));
             app.manage(ForgeManager::new(data_dir.clone()));
             app.manage(ModrinthManager::new());
-            app.manage(ModpackManager::new(data_dir.clone()));
+            let modpack_manager = ModpackManager::new(data_dir.clone());
+            for issue in modpack_manager.cleanup_stale_staging() {
+                report_startup_issue(
+                    &data_dir,
+                    "整合包暂存清理异常",
+                    "modpack-staging-cleanup",
+                    &issue,
+                );
+            }
+            app.manage(modpack_manager);
             let account_manager = AccountManager::new(data_dir).map_err(std::io::Error::other)?;
             app.manage(account_manager);
             Ok(())
@@ -895,4 +983,50 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running LUMEN Launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_diagnostics_append_json_lines_and_rotate_at_the_size_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-startup-diagnostics-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let diagnostics_path = root.join(STARTUP_DIAGNOSTICS_FILE);
+        fs::create_dir_all(diagnostics_path.parent().unwrap()).unwrap();
+        fs::write(
+            &diagnostics_path,
+            vec![b'x'; MAX_STARTUP_DIAGNOSTICS_BYTES as usize],
+        )
+        .unwrap();
+
+        append_startup_diagnostic(&root, "modpack-update-recovery", "first issue").unwrap();
+        append_startup_diagnostic(&root, "modpack-staging-cleanup", "second issue").unwrap();
+
+        assert_eq!(
+            fs::metadata(root.join(STARTUP_DIAGNOSTICS_PREVIOUS_FILE))
+                .unwrap()
+                .len(),
+            MAX_STARTUP_DIAGNOSTICS_BYTES
+        );
+        let lines = fs::read_to_string(&diagnostics_path).unwrap();
+        let records = lines
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["category"], "modpack-update-recovery");
+        assert_eq!(records[0]["message"], "first issue");
+        assert_eq!(records[1]["category"], "modpack-staging-cleanup");
+        assert!(records[1]["timestampMs"].as_u64().unwrap() > 0);
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

@@ -140,9 +140,7 @@ async fn handle_connection(
 
     let result = parse_callback_target(target, expected_state);
     match result {
-        Ok(code) => {
-            return Some(Ok(CallbackGrant { code, stream }));
-        }
+        Ok(code) => Some(Ok(CallbackGrant { code, stream })),
         Err(error) => {
             if error.kind == OAuthErrorKind::Cancelled {
                 let _ = write_response(&mut stream, 200, false, "Microsoft 登录已取消").await;
