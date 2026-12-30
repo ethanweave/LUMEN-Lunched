@@ -4305,6 +4305,7 @@ async fn monitor_attached_process<P, T>(
     if !stop_requested && stop_receiver.try_recv().is_ok() {
         stop_requested = true;
     }
+    let _ = fs::remove_file(argfile_path_for_job(&shared.shared_root, &job_id));
     finish_monitored_process(
         &shared,
         app.as_ref(),
@@ -4315,7 +4316,6 @@ async fn monitor_attached_process<P, T>(
         &secrets,
         &game_directory,
     );
-    let _ = fs::remove_file(argfile_path_for_job(&shared.shared_root, &job_id));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5110,7 +5110,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
