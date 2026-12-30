@@ -31,6 +31,40 @@ export interface InstanceInput {
   modLoaderVersion: string;
 }
 
+export interface MemoryPreviewInput {
+  memoryMb: number;
+  minecraftVersion: string;
+  modLoader: ModLoader;
+  modLoaderVersion: string;
+  javaPath: string;
+}
+
+export type MemorySource =
+  | "automatic"
+  | "instanceOverride"
+  | "nativeJvmArgs";
+
+export type MemoryWorkload =
+  | "vanilla"
+  | "light"
+  | "medium"
+  | "heavy"
+  | "veryHeavy";
+
+export interface MemoryResolution {
+  heapMib: number;
+  source: MemorySource;
+  gcArgs: string[];
+  warnings: string[];
+  errors: string[];
+  snapshot: {
+    totalMb: number;
+    availableMb: number;
+  };
+  modCount: number;
+  workload: MemoryWorkload;
+}
+
 export type JavaRuntimeSource = "managed" | "system" | "local" | "custom";
 
 export interface ManagedJava {

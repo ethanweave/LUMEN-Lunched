@@ -4,11 +4,13 @@ LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、
 
 当前源码以 **1.2.0** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补齐 Java 25 安装入口，并接入带签名校验的 Tauri 自动更新链路。v1.2.0 起，使用 NSIS 安装版的可信用户会在后续版本发布时收到更新提示并可从设置页安装；v1.1.0 及更早版本没有更新器，需要手动安装一次 v1.2.0。历史 0.10.0、1.0.0 与 1.1.0 发行包继续作为不可变交付保留。
 
+`v1.2.0` 发布后的当前工作区继续接入了自动内存预算、版本原生 JVM 参数所有权和统一内存预览；这些修改尚未提交或形成新的发行包。
+
 ## 五个主页面
 
 | 页面 | 已实现内容 |
 | --- | --- |
-| 实例 | 空实例库起步，创建、编辑、删除、搜索、按加载器筛选与排序；新建实例的快捷版本从 Mojang 官方清单动态读取最近正式版并默认最新版本，也可手动输入快照或旧版本；每个实例独立保存 Minecraft 版本、内存、Java 与加载器配置；卡片展示真实运行状态并可直接启动。 |
+| 实例 | 空实例库起步，创建、编辑、删除、搜索、按加载器筛选与排序；新建实例的快捷版本从 Mojang 官方清单动态读取最近正式版并默认最新版本，也可手动输入快照或旧版本；新实例默认使用自动内存，编辑时只读显示当前系统预计堆上限；旧实例已保存的手动值原样保留；卡片展示真实运行状态并可直接启动。 |
 | Mods | 绑定当前实例的 Minecraft 版本与加载器；管理 Fabric、Quilt、Forge 安装；从 Modrinth 搜索、检查依赖与兼容性、校验文件、安装、启用、禁用和删除 Mod。 |
 | 整合包 | 浏览与筛选 Modrinth 整合包；安装时创建独立实例；导入本地 `.mrpack`；检查更新并保留存档和自定义文件；导出现有实例为 `.mrpack`。 |
 | 下载 | 从 Mojang 官方版本清单筛选、搜索版本；安装到选定实例；显示真实安装进度，支持取消、复验与缺失文件修复。 |
@@ -42,6 +44,13 @@ LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、
 - 设置页可一键安装 Java 8、17、21 与 25 独立 Runtime；当前 2026 年号 Minecraft 版本所需的 Java 25 与后端 `java-runtime-epsilon` 映射保持一致。
 - Runtime 下载包含声明大小校验、SHA-1 校验、暂存目录实测、原子提交、取消清理与重启状态恢复。被实例引用的 Runtime 或正在安装的 Runtime 不能删除。
 - Java Runtime 的兼容安装命令与删除命令共享运行时操作保护；Prism 实例导入也使用同一保护，禁止与游戏启动或 Java 维护并发执行。
+- 新建实例与整合包实例默认保存 `memoryMb: 0`（自动）；旧实例已保存的手动值不会迁移、截断或被静默改写。
+- 自动内存以真正构造 JVM 参数前重新采样的 Windows 可用物理内存为预算：先按 `min(4096 MiB, max(1024 MiB, 可用内存 × 15%))` 动态保留系统余量，再对剩余部分的前 8 GiB 取 80%、超出部分取 20%，按 256 MiB 取整并限制在 16 GiB 内。安全预算不足 512 MiB 时明确拒绝启动，不硬塞最低值。
+- Mod 数量只生成 Vanilla、Light、Medium、Heavy、Very Heavy 负载建议与警告，不会把建议下限叠加到安全预算之上。自动路径不生成 `-Xms`；手动实例值在启动前仍会检查当前可用内存。
+- 统一 `memory.rs` Resolver 同时服务实例弹窗预览、启动前校验和实际 JVM 参数构造。预览显示预计 Java 堆、当前系统已用/总内存；实际启动前会重新采样，且新实例或未安装版本会明确提示预览尚未包含版本原生参数。
+- 版本原生 JVM 参数由同一策略解析：安全的 `-Xmx`、`-XX:MaxHeapSize`、`-XX:MaxRAMPercentage`、`-XX:ErgoHeapSizeLimit` 与 `-Xms` 会保留；超预算、重复硬上限或手动覆盖时会去掉竞争上限并生成唯一保护值。`-XX:MaxRAMPercentage` 以 JVM 可见总内存或显式 `-XX:MaxRAM` 为基准，不使用瞬时可用内存。含 `@argfile` 或冲突 GC 开关时拒绝启动，避免无法审计的参数绕过所有权检查。
+- 自动模式在版本未指定 GC 时使用标准 `-XX:+UseG1GC`，不注入社区激进调优参数；版本已提供的 GC 策略会完整保留而不叠加第二套选择开关。ZGC/分代 ZGC 的内部版本回退规则保留在 Resolver 中，但当前界面不暴露这些高级预设，实际启动固定使用自动策略。
+- 当前仍只支持 Windows x64 Java；32 位 Java 会在探测阶段被明确拒绝，因为现有安装计划与原生库也按 x64 选择。Resolver 对 32 位 Runtime 的 1 GiB 上限作为防御性规则保留，不表示 32 位启动链路已经验收。
 - 启动前校验客户端 JAR、Libraries、Assets、旧版 Resources、Natives、加载器 profile 与已启用 Mod；可恢复的缺失或损坏会复用现有下载器修复并再次复验。
 - Rust/Tokio 使用实例绑定的 Java 与真实 Microsoft 启动身份创建 Minecraft 进程，支持 Vanilla、Fabric、Quilt 与 Forge。
 
@@ -93,7 +102,7 @@ LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、
 | 模块 | 命令 |
 | --- | --- |
 | 系统与窗口 | `get_system_info`、`show_main_window` |
-| 实例 | `get_launcher_state`、`create_instance`、`update_instance`、`rename_instance`、`delete_instance`、`select_instance`、`inspect_prism_instance`、`import_prism_instance` |
+| 实例 | `get_launcher_state`、`create_instance`、`update_instance`、`rename_instance`、`delete_instance`、`select_instance`、`preview_instance_memory`、`inspect_prism_instance`、`import_prism_instance` |
 | Vanilla | `get_vanilla_manifest`、`get_vanilla_install_state`、`install_vanilla_version`、`cancel_vanilla_install` |
 | 账号 | `get_account_state`、`restore_microsoft_session`、`start_microsoft_browser_login`、`complete_microsoft_browser_login`、`start_microsoft_device_login`、`complete_microsoft_device_login`、`cancel_microsoft_login`、`cancel_microsoft_device_login`、`open_microsoft_login_page`、`switch_microsoft_account`、`logout_microsoft_account` |
 | Java | `get_java_runtimes`、`add_local_java_runtime`、`remove_java_runtime`、`start_java_runtime_install`、`cancel_java_runtime_install`、`get_java_runtime_job`、`install_java_runtime` |
@@ -208,6 +217,7 @@ $env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
 - 真实 Microsoft 正版账号交互登录与受信任 Authenticode 签名仍需要外部凭据或证书及人工操作，自动化测试不能替代。
 - 不支持跨 Minecraft 版本或跨加载器原地迁移整合包，也不支持整合包自动备份的一键恢复界面。
 - 当前交付不包含资源包、Shader、世界存档或独立概览详情页；Mods、整合包、下载、账号、Java 与诊断能力分别位于现有页面和启动窗口。
+- 当前普通实例弹窗不提供新的手动内存滑条或 GC 预设选择器；已保存的旧手动内存值继续只读保留。带能力探测的 ZGC、分代 ZGC 与 G1 调优界面属于后续可选能力，不属于本轮交付。
 - 不支持离线账号、自定义认证服务器、内置 Client Secret 或游戏内自动登录。
 - 不支持云端同步、跨设备迁移、实例通用导入、Beta/自定义更新通道、强制静默安装、更新回滚界面，或跨会话日志搜索与崩溃趋势图。
 - 下载页当前处理 Vanilla 安装任务，不提供全局暂停、历史任务队列或跨重启继续下载。

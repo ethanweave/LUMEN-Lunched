@@ -1,3 +1,4 @@
+use crate::memory::{AUTOMATIC_MEMORY_MB, MANUAL_MEMORY_MAX_MB, MANUAL_MEMORY_MIN_MB};
 use crate::vanilla::download::write_atomic_json;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -11,8 +12,6 @@ const INSTANCES_DIR: &str = "instances";
 const STATE_FILE: &str = "launcher-state.json";
 const CONFIG_FILE: &str = "instance.json";
 const GAME_DIR_NAME: &str = "game";
-const MIN_MEMORY_MB: u32 = 1024;
-const MAX_MEMORY_MB: u32 = 32768;
 const MAX_NAME_CHARS: usize = 48;
 const MAX_VERSION_CHARS: usize = 64;
 const MAX_JAVA_PATH_CHARS: usize = 1024;
@@ -614,9 +613,11 @@ fn normalize_java_path(java_path: &str) -> Result<String, String> {
 }
 
 fn validate_memory(memory_mb: u32) -> Result<u32, String> {
-    if !(MIN_MEMORY_MB..=MAX_MEMORY_MB).contains(&memory_mb) {
+    if memory_mb != AUTOMATIC_MEMORY_MB
+        && !(MANUAL_MEMORY_MIN_MB..=MANUAL_MEMORY_MAX_MB).contains(&memory_mb)
+    {
         return Err(format!(
-            "内存分配必须在 {MIN_MEMORY_MB} MB 到 {MAX_MEMORY_MB} MB 之间"
+            "内存分配必须为自动，或在 {MANUAL_MEMORY_MIN_MB} MB 到 {MANUAL_MEMORY_MAX_MB} MB 之间"
         ));
     }
     Ok(memory_mb)
@@ -837,6 +838,19 @@ mod tests {
             switched.selected_instance_id.as_deref(),
             Some(created_id.as_str())
         );
+    }
+
+    #[test]
+    fn accepts_automatic_memory_as_the_default_instance_setting() {
+        let root = TestRoot::new("automatic-memory");
+        let manager = root.manager();
+        let mut input = create_input("自动内存");
+        input.memory_mb = AUTOMATIC_MEMORY_MB;
+
+        let state = manager
+            .create_instance(input)
+            .expect("automatic memory should be accepted");
+        assert_eq!(state.instances[0].memory_mb, AUTOMATIC_MEMORY_MB);
     }
 
     #[test]

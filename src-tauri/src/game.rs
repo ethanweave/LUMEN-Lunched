@@ -1,5 +1,10 @@
 use crate::instances::{InstanceManager, ManagedInstance};
 use crate::java::{JavaManager, JavaProgress, JavaProgressCallback};
+use crate::memory::{
+    analyze_native_jvm_args, count_active_mods, is_gc_argument, is_upper_heap_argument,
+    resolve_memory, GcPreset, JavaInfo, MemoryPreviewInput, MemoryResolution, MemorySnapshot,
+    MemorySource, NativeJvmPolicy,
+};
 use crate::vanilla::download::{
     extract_archive, fetch_bytes_with_retry, file_matches, make_client, normalize_sha1, now_millis,
     safe_join, safe_relative_path, sha1_file, storage_segment, validate_version_id,
@@ -319,6 +324,102 @@ impl GameManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .snapshot
             .clone()
+    }
+
+    pub async fn preview_memory(
+        &self,
+        existing: Option<ManagedInstance>,
+        input: &MemoryPreviewInput,
+        java: &JavaManager,
+    ) -> Result<MemoryResolution, String> {
+        let snapshot = MemorySnapshot::sample()?;
+        let version_id = validate_version_id(&input.minecraft_version)?;
+        let mod_loader = input.mod_loader.trim().to_ascii_lowercase();
+        if !matches!(
+            mod_loader.as_str(),
+            "vanilla" | "fabric" | "quilt" | "forge"
+        ) {
+            return Err(format!("不支持的 Mod 加载器：{mod_loader}"));
+        }
+        let preview_instance = existing.map(|mut instance| {
+            instance.minecraft_version = input.minecraft_version.trim().to_string();
+            instance.memory_mb = input.memory_mb;
+            instance.java_path = input.java_path.trim().to_string();
+            instance.mod_loader = mod_loader.clone();
+            instance.mod_loader_version = input.mod_loader_version.trim().to_string();
+            instance
+        });
+        let mut warnings = Vec::new();
+        let game_directory = preview_instance
+            .as_ref()
+            .and_then(|instance| resolve_game_directory(instance).ok());
+        if preview_instance.is_none() {
+            warnings.push(
+                "新实例尚未安装版本文件，预览只按当前系统内存估算；实际启动前会重新采样并检查版本原生 JVM 参数"
+                    .to_string(),
+            );
+        } else if game_directory.is_none() {
+            warnings.push(
+                "实例游戏目录尚不可用，预览未计入版本原生 JVM 参数；实际启动前会重新校验"
+                    .to_string(),
+            );
+        }
+        let mod_count = game_directory
+            .as_ref()
+            .map(|directory| count_active_mods(&mod_loader, directory))
+            .unwrap_or(0);
+
+        let mut native = NativeJvmPolicy::default();
+        let mut required_java = None;
+        let mut component = None;
+        if let (Some(instance), Some(game_directory)) =
+            (preview_instance.as_ref(), game_directory.as_ref())
+        {
+            let preparation =
+                loader_launch_json_path(instance, game_directory).and_then(|loader_path| {
+                    let shared_root = self.shared.shared_root.clone();
+                    let instance_directory = PathBuf::from(&instance.instance_directory);
+                    let game_directory = game_directory.clone();
+                    let version_id = version_id.clone();
+                    load_launch_preparation_with_override(
+                        &shared_root,
+                        &instance_directory,
+                        &game_directory,
+                        &version_id,
+                        loader_path.as_deref(),
+                    )
+                });
+            match preparation {
+                Ok(preparation) => {
+                    required_java = Some(JavaManager::required_major(
+                        &preparation.plan.resolved_json,
+                        &preparation.plan.version_id,
+                    ));
+                    component = JavaManager::required_component(&preparation.plan.resolved_json);
+                    match preview_native_jvm_policy(&preparation, snapshot) {
+                        Ok(policy) => native = policy,
+                        Err(error) => warnings.push(format!(
+                            "预览未计入版本原生 JVM 参数；实际启动前仍会重新检查：{error}"
+                        )),
+                    }
+                }
+                Err(error) => warnings.push(format!(
+                    "预览尚未读取到已安装版本的原生 JVM 参数，实际启动时会重新校验：{error}"
+                )),
+            }
+        }
+
+        let java_info = preview_java_info(java, &input.java_path, required_java, component)?;
+        let mut resolution = resolve_memory(
+            input.memory_mb,
+            snapshot,
+            mod_count,
+            java_info,
+            &native,
+            GcPreset::Auto,
+        );
+        resolution.warnings.extend(warnings);
+        Ok(resolution)
     }
 
     #[cfg(test)]
@@ -712,6 +813,10 @@ impl GameManager {
             snapshot.progress = snapshot.progress.max(72.0);
         });
         let target = TargetPlatform::current();
+        let java_info = JavaInfo {
+            major_version: runtime.major_version,
+            is_64_bit: runtime.architecture == "x64",
+        };
         let launch = build_launch_spec(
             &self.shared.shared_root,
             instance,
@@ -719,7 +824,31 @@ impl GameManager {
             runtime.executable.clone(),
             identity,
             &target,
+            java_info,
         )?;
+        if let Some(memory) = &launch.memory {
+            append_log(
+                &self.shared,
+                app.as_ref(),
+                job_id,
+                "launcher",
+                &format!(
+                    "内存策略 · {} MB · {:?} · {} 个 Mod",
+                    memory.heap_mib, memory.source, memory.mod_count
+                ),
+                &secrets,
+            );
+            for warning in &memory.warnings {
+                append_log(
+                    &self.shared,
+                    app.as_ref(),
+                    job_id,
+                    "launcher",
+                    &format!("内存提示 · {warning}"),
+                    &secrets,
+                );
+            }
+        }
         let process_arguments = prepare_process_arguments(
             &self.shared.shared_root,
             job_id,
@@ -1622,6 +1751,7 @@ struct LaunchSpec {
     main_class: String,
     game_arguments: Vec<String>,
     working_directory: PathBuf,
+    memory: Option<MemoryResolution>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2490,6 +2620,7 @@ fn build_launch_spec(
     java_executable: PathBuf,
     identity: &GameIdentity,
     target: &TargetPlatform,
+    java: JavaInfo,
 ) -> Result<LaunchSpec, String> {
     let plan = &preparation.plan;
     let main_class = plan
@@ -2546,11 +2677,17 @@ fn build_launch_spec(
     if let Some(logging) = &preparation.logging_config {
         values.insert("path".to_string(), path_for_command(&logging.path));
     }
-    let jvm_arguments = build_jvm_arguments(
+    let mod_count = count_active_mods(&instance.mod_loader, &game_directory);
+    let JvmArgumentBuild {
+        arguments: jvm_arguments,
+        memory,
+    } = build_jvm_arguments(
         &plan.resolved_json,
         target,
         &values,
         instance.memory_mb,
+        mod_count,
+        java,
         preparation.logging_config.as_ref(),
     )?;
     let game_arguments = build_game_arguments(&plan.resolved_json, target, &values)?;
@@ -2564,6 +2701,7 @@ fn build_launch_spec(
         main_class: main_class.to_string(),
         game_arguments,
         working_directory: PathBuf::from(path_for_command(&game_directory)),
+        memory: Some(memory),
     })
 }
 
@@ -2641,39 +2779,84 @@ fn placeholder_values(
     values
 }
 
+struct JvmArgumentBuild {
+    arguments: Vec<String>,
+    memory: MemoryResolution,
+}
+
 fn build_jvm_arguments(
     raw: &Value,
     target: &TargetPlatform,
     values: &HashMap<String, String>,
     memory_mb: u32,
+    mod_count: usize,
+    java: JavaInfo,
     logging_config: Option<&LoggingConfig>,
-) -> Result<Vec<String>, String> {
-    let mut arguments = Vec::new();
-    let minimum_memory = memory_mb.clamp(64, 1024);
-    arguments.push(format!("-Xms{minimum_memory}M"));
-    arguments.push(format!("-Xmx{memory_mb}M"));
+) -> Result<JvmArgumentBuild, String> {
+    let snapshot = MemorySnapshot::sample()?;
+    build_jvm_arguments_with_snapshot(
+        raw,
+        target,
+        values,
+        memory_mb,
+        mod_count,
+        java,
+        snapshot,
+        logging_config,
+    )
+}
 
-    if let Some(entries) = raw
+#[allow(clippy::too_many_arguments)]
+fn build_jvm_arguments_with_snapshot(
+    raw: &Value,
+    target: &TargetPlatform,
+    values: &HashMap<String, String>,
+    memory_mb: u32,
+    mod_count: usize,
+    java: JavaInfo,
+    snapshot: MemorySnapshot,
+    logging_config: Option<&LoggingConfig>,
+) -> Result<JvmArgumentBuild, String> {
+    let templated = if let Some(entries) = raw
         .get("arguments")
         .and_then(|arguments| arguments.get("jvm"))
         .and_then(Value::as_array)
     {
-        let templated = evaluate_argument_entries(entries, target, values)?;
-        let mut iter = templated.into_iter();
-        while let Some(argument) = iter.next() {
-            if argument.starts_with("-Xms") || argument.starts_with("-Xmx") {
-                continue;
-            }
-            if matches!(argument.as_str(), "-cp" | "-classpath") {
-                let Some(value) = iter.next() else {
-                    return Err("版本 JVM 参数中的 Classpath 标志缺少值".to_string());
-                };
-                arguments.push(argument);
-                arguments.push(value);
-                continue;
-            }
-            arguments.push(argument);
+        evaluate_argument_entries(entries, target, values)?
+    } else {
+        Vec::new()
+    };
+    let (resolution, native) =
+        resolve_jvm_memory(&templated, memory_mb, mod_count, java, snapshot)?;
+
+    let preserve_native_heap = memory_mb == 0 && resolution.source == MemorySource::NativeJvmArgs;
+    let preserve_native_gc =
+        memory_mb == 0 && native.has_gc_policy() && resolution.gc_args == native.gc_arguments;
+
+    let mut arguments = Vec::with_capacity(templated.len() + resolution.gc_args.len() + 4);
+    if !preserve_native_heap {
+        arguments.push(format!("-Xmx{}M", resolution.heap_mib));
+    }
+    if !preserve_native_gc {
+        arguments.extend(resolution.gc_args.iter().cloned());
+    }
+    let mut iter = templated.into_iter();
+    while let Some(argument) = iter.next() {
+        if !preserve_native_heap && is_upper_heap_argument(&argument) {
+            continue;
         }
+        if !preserve_native_gc && is_gc_argument(&argument) {
+            continue;
+        }
+        if matches!(argument.as_str(), "-cp" | "-classpath") {
+            let Some(value) = iter.next() else {
+                return Err("版本 JVM 参数中的 Classpath 标志缺少值".to_string());
+            };
+            arguments.push(argument);
+            arguments.push(value);
+            continue;
+        }
+        arguments.push(argument);
     }
 
     if let Some(logging) = logging_config {
@@ -2715,7 +2898,103 @@ fn build_jvm_arguments(
             env!("CARGO_PKG_VERSION")
         ));
     }
-    Ok(arguments)
+    Ok(JvmArgumentBuild {
+        arguments,
+        memory: resolution,
+    })
+}
+
+fn resolve_jvm_memory(
+    templated: &[String],
+    memory_mb: u32,
+    mod_count: usize,
+    java: JavaInfo,
+    snapshot: MemorySnapshot,
+) -> Result<(MemoryResolution, NativeJvmPolicy), String> {
+    let native = analyze_native_jvm_args(templated, snapshot);
+    let resolution = resolve_memory(
+        memory_mb,
+        snapshot,
+        mod_count,
+        java,
+        &native,
+        GcPreset::Auto,
+    );
+    if !resolution.errors.is_empty() {
+        return Err(resolution.errors.join("；"));
+    }
+    Ok((resolution, native))
+}
+
+fn preview_native_jvm_policy(
+    preparation: &LaunchPreparation,
+    snapshot: MemorySnapshot,
+) -> Result<NativeJvmPolicy, String> {
+    let identity = GameIdentity {
+        uuid: String::new(),
+        name: String::new(),
+        access_token: String::new(),
+        xuid: String::new(),
+        user_type: String::new(),
+        client_id: String::new(),
+    };
+    let empty = Path::new("");
+    let mut values = placeholder_values(
+        &preparation.plan,
+        &identity,
+        empty,
+        empty,
+        empty,
+        empty,
+        "",
+        ";",
+    );
+    if let Some(logging) = &preparation.logging_config {
+        values.insert("path".to_string(), path_for_command(&logging.path));
+    }
+    let arguments = preparation
+        .plan
+        .resolved_json
+        .get("arguments")
+        .and_then(|arguments| arguments.get("jvm"))
+        .and_then(Value::as_array)
+        .map(|entries| evaluate_argument_entries(entries, &TargetPlatform::current(), &values))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(analyze_native_jvm_args(&arguments, snapshot))
+}
+
+fn preview_java_info(
+    java: &JavaManager,
+    custom_path: &str,
+    required_major: Option<u32>,
+    component: Option<String>,
+) -> Result<JavaInfo, String> {
+    let custom_path = custom_path.trim();
+    if !custom_path.is_empty() {
+        let runtime = JavaManager::inspect_executable(Path::new(custom_path))
+            .map_err(|error| format!("预览所用的自定义 Java 路径不可用：{error}"))?;
+        return Ok(JavaInfo {
+            major_version: runtime.major_version,
+            is_64_bit: runtime.architecture == "x64",
+        });
+    }
+    if let Some(required) = required_major {
+        if let Some(runtime) = java.detect_matching(required, component.as_deref())? {
+            return Ok(JavaInfo {
+                major_version: runtime.major_version,
+                is_64_bit: runtime.architecture == "x64",
+            });
+        }
+        return Ok(JavaInfo {
+            major_version: required,
+            is_64_bit: true,
+        });
+    }
+    Ok(JavaInfo {
+        major_version: 21,
+        is_64_bit: true,
+    })
 }
 
 fn has_classpath_flag(arguments: &[String]) -> bool {
@@ -4295,6 +4574,20 @@ mod tests {
         }
     }
 
+    fn java_info(major_version: u32) -> JavaInfo {
+        JavaInfo {
+            major_version,
+            is_64_bit: true,
+        }
+    }
+
+    fn memory_snapshot(total_mb: u64, available_mb: u64) -> MemorySnapshot {
+        MemorySnapshot {
+            total_mb,
+            available_mb,
+        }
+    }
+
     fn identity(token: &str) -> GameIdentity {
         GameIdentity {
             uuid: "0123456789abcdef0123456789abcdef".to_string(),
@@ -4389,8 +4682,13 @@ mod tests {
                 ]
             }
         });
-        let arguments = build_jvm_arguments(&raw, &target, &values, 4096, None).unwrap();
+        let built =
+            build_jvm_arguments(&raw, &target, &values, 4096, 0, java_info(21), None).unwrap();
+        let arguments = built.arguments;
         assert!(arguments.contains(&"-Xmx4096M".to_string()));
+        assert!(!arguments
+            .iter()
+            .any(|argument| argument.starts_with("-Xms")));
         assert_eq!(
             arguments
                 .iter()
@@ -4412,9 +4710,244 @@ mod tests {
             sha1: String::new(),
             size: 0,
         };
-        let arguments =
-            build_jvm_arguments(&raw, &target, &values_with_path, 4096, Some(&logging)).unwrap();
+        let arguments = build_jvm_arguments(
+            &raw,
+            &target,
+            &values_with_path,
+            4096,
+            0,
+            java_info(21),
+            Some(&logging),
+        )
+        .unwrap()
+        .arguments;
         assert!(arguments.contains(&"-Dlog4j.configurationFile=C:\\logs\\client.xml".to_string()));
+    }
+
+    #[test]
+    fn safe_native_heap_and_gc_policy_are_preserved_without_launcher_duplicates() {
+        let target = windows_target();
+        let values = placeholder_map();
+        let raw = json!({
+            "arguments": {
+                "jvm": [
+                    "-Xmx4G",
+                    "-Xms2G",
+                    "-XX:+UseZGC",
+                    "-Dpreserved=true"
+                ]
+            }
+        });
+        let built = build_jvm_arguments_with_snapshot(
+            &raw,
+            &target,
+            &values,
+            0,
+            0,
+            java_info(21),
+            memory_snapshot(32768, 16384),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(built.memory.heap_mib, 4096);
+        assert_eq!(built.memory.source, MemorySource::NativeJvmArgs);
+        assert_eq!(
+            built
+                .arguments
+                .iter()
+                .filter(|argument| argument.starts_with("-Xmx"))
+                .count(),
+            1
+        );
+        assert!(built.arguments.contains(&"-Xms2G".to_string()));
+        assert!(built.arguments.contains(&"-XX:+UseZGC".to_string()));
+        assert!(!built.arguments.contains(&"-XX:+UseG1GC".to_string()));
+    }
+
+    #[test]
+    fn unsafe_native_heap_is_replaced_with_a_guard_while_other_heap_flags_remain() {
+        let target = windows_target();
+        let values = placeholder_map();
+        let raw = json!({
+            "arguments": {
+                "jvm": [
+                    "-Xmx8G",
+                    "-XX:MaxHeapSize=8G",
+                    "-Xms1G",
+                    "-Dpreserved=true"
+                ]
+            }
+        });
+        let built = build_jvm_arguments_with_snapshot(
+            &raw,
+            &target,
+            &values,
+            0,
+            0,
+            java_info(21),
+            memory_snapshot(8192, 4096),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(built.memory.source, MemorySource::Automatic);
+        assert_eq!(built.memory.heap_mib, 2304);
+        assert!(built.arguments.contains(&"-Xmx2304M".to_string()));
+        assert_eq!(
+            built
+                .arguments
+                .iter()
+                .filter(|argument| is_upper_heap_argument(argument))
+                .count(),
+            1
+        );
+        assert!(built.arguments.contains(&"-Xms1G".to_string()));
+        assert!(built.arguments.contains(&"-Dpreserved=true".to_string()));
+    }
+
+    #[test]
+    fn manual_instance_memory_replaces_native_upper_bounds_without_removing_initial_heap() {
+        let target = windows_target();
+        let values = placeholder_map();
+        let raw = json!({
+            "arguments": {
+                "jvm": [
+                    "-Xmx4G",
+                    "-XX:MaxRAMPercentage=25",
+                    "-Xms2G",
+                    "-Dpreserved=true"
+                ]
+            }
+        });
+        let built = build_jvm_arguments_with_snapshot(
+            &raw,
+            &target,
+            &values,
+            8192,
+            0,
+            java_info(21),
+            memory_snapshot(32768, 16384),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(built.memory.source, MemorySource::InstanceOverride);
+        assert!(built.arguments.contains(&"-Xmx8192M".to_string()));
+        assert_eq!(
+            built
+                .arguments
+                .iter()
+                .filter(|argument| is_upper_heap_argument(argument))
+                .count(),
+            1
+        );
+        assert!(built.arguments.contains(&"-Xms2G".to_string()));
+        assert!(built.arguments.contains(&"-Dpreserved=true".to_string()));
+    }
+
+    #[test]
+    fn native_max_heap_size_and_initial_heap_are_not_treated_as_unknown_arguments() {
+        let target = windows_target();
+        let values = placeholder_map();
+        let raw = json!({
+            "arguments": {
+                "jvm": [
+                    "-XX:MaxHeapSize=4G",
+                    "-XX:InitialHeapSize=1G"
+                ]
+            }
+        });
+        let built = build_jvm_arguments_with_snapshot(
+            &raw,
+            &target,
+            &values,
+            0,
+            0,
+            java_info(21),
+            memory_snapshot(32768, 16384),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(built.memory.heap_mib, 4096);
+        assert_eq!(built.memory.source, MemorySource::NativeJvmArgs);
+        assert!(!built
+            .arguments
+            .iter()
+            .any(|argument| argument.starts_with("-Xmx")));
+        assert!(built.arguments.contains(&"-XX:MaxHeapSize=4G".to_string()));
+        assert!(built
+            .arguments
+            .contains(&"-XX:InitialHeapSize=1G".to_string()));
+    }
+
+    #[test]
+    fn modern_minecraft_ergonomic_heap_policy_is_kept_without_an_injected_xmx() {
+        let target = windows_target();
+        let values = placeholder_map();
+        let raw = json!({
+            "arguments": {
+                "jvm": [
+                    "-XX:ErgoHeapSizeLimit=4G",
+                    "-XX:MaxRAMPercentage=25"
+                ]
+            }
+        });
+        let built = build_jvm_arguments_with_snapshot(
+            &raw,
+            &target,
+            &values,
+            0,
+            0,
+            JavaInfo {
+                major_version: 25,
+                is_64_bit: true,
+            },
+            memory_snapshot(32768, 16384),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(built.memory.heap_mib, 4096);
+        assert_eq!(built.memory.source, MemorySource::NativeJvmArgs);
+        assert!(!built
+            .arguments
+            .iter()
+            .any(|argument| argument.starts_with("-Xmx")));
+        assert!(built
+            .arguments
+            .contains(&"-XX:ErgoHeapSizeLimit=4G".to_string()));
+        assert!(built
+            .arguments
+            .contains(&"-XX:MaxRAMPercentage=25".to_string()));
+    }
+
+    #[tokio::test]
+    async fn memory_preview_for_a_new_instance_uses_the_shared_resolver() {
+        let temp = TempRoot::new("memory-preview-new-instance");
+        let game = GameManager::new(temp.path.clone());
+        let java = JavaManager::new(temp.path.clone());
+        let input = MemoryPreviewInput {
+            memory_mb: 0,
+            minecraft_version: "26.4.1".to_string(),
+            mod_loader: "vanilla".to_string(),
+            mod_loader_version: String::new(),
+            java_path: String::new(),
+        };
+
+        let resolution = game
+            .preview_memory(None, &input, &java)
+            .await
+            .expect("new instance preview should return a resolution");
+
+        assert_eq!(resolution.source, MemorySource::Automatic);
+        assert_eq!(resolution.mod_count, 0);
+        assert_eq!(resolution.gc_args, vec!["-XX:+UseG1GC".to_string()]);
+        assert!(resolution
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("新实例尚未安装")));
     }
 
     #[test]
@@ -4458,6 +4991,7 @@ mod tests {
             main_class: "example.Main".to_string(),
             game_arguments,
             working_directory: temp.path.clone(),
+            memory: None,
         };
         let prepared =
             prepare_process_arguments(&temp.path, "job-argfile", &launch, 21, &[token.to_string()])
@@ -4489,6 +5023,7 @@ mod tests {
             main_class: "example.Main".to_string(),
             game_arguments: Vec::new(),
             working_directory: temp.path.clone(),
+            memory: None,
         };
         let error = prepare_process_arguments(&temp.path, "job-java8", &launch, 8, &[])
             .err()
@@ -4512,6 +5047,7 @@ mod tests {
             main_class: "M".to_string(),
             game_arguments: Vec::new(),
             working_directory: temp.path.clone(),
+            memory: None,
         };
         assert_eq!(
             windows_command_line_units(executable, &exact_launch.arguments),
@@ -4530,6 +5066,7 @@ mod tests {
             main_class: "M".to_string(),
             game_arguments: Vec::new(),
             working_directory: temp.path.clone(),
+            memory: None,
         };
         assert_eq!(
             windows_command_line_units(executable, &over_launch.arguments),
@@ -4987,6 +5524,7 @@ mod tests {
             PathBuf::from("java.exe"),
             &identity(&fixture.token),
             &windows_target(),
+            java_info(21),
         )
         .expect("build Fabric launch spec");
         assert!(spec.arguments.contains(&"example.FabricMain".to_string()));
@@ -5069,6 +5607,7 @@ mod tests {
             PathBuf::from("java.exe"),
             &identity(&fixture.token),
             &windows_target(),
+            java_info(21),
         )
         .expect("build Forge launch spec");
         assert!(spec
@@ -5116,6 +5655,7 @@ mod tests {
             PathBuf::from("java.exe"),
             &identity(&fixture.token),
             &windows_target(),
+            java_info(21),
         )
         .expect("build spec");
         let canonical_game = PathBuf::from(path_for_command(
@@ -5224,6 +5764,7 @@ mod tests {
             PathBuf::from("java.exe"),
             &identity(&fixture.token),
             &windows_target(),
+            java_info(21),
         )
         .expect("build virtual asset launch spec");
         let assets_index = spec

@@ -2,6 +2,7 @@ use crate::forge::ForgeManager;
 use crate::game::GameManager;
 use crate::instances::{InstanceInput, InstanceManager, ManagedInstance};
 use crate::java::JavaManager;
+use crate::memory::AUTOMATIC_MEMORY_MB;
 use crate::modloaders::FabricManager;
 use crate::vanilla::download::{
     copy_file_atomic_cancellable, copy_file_atomic_cancellable_sync, copy_file_atomic_sync,
@@ -4059,7 +4060,7 @@ async fn install_parsed_pack(
     let created = instances.create_instance(InstanceInput {
         name: instance_name,
         minecraft_version: minecraft_version.clone(),
-        memory_mb: 4096,
+        memory_mb: AUTOMATIC_MEMORY_MB,
         java_path: String::new(),
         mod_loader: loader.clone(),
         mod_loader_version: loader_version.clone(),

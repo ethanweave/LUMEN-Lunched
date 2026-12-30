@@ -666,10 +666,6 @@ textarea {
   scrollbar-width: thin;
 }
 
-.memory-slider {
-  height: 22px;
-  accent-color: var(--action-background);
-}
 }
 
 .motion-reduce-ui *,

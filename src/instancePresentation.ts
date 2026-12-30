@@ -1,7 +1,10 @@
 import type { Instance, ManagedInstance } from "./types";
 import type { ModLoader } from "./types";
 
+export const AUTOMATIC_MEMORY_MB = 0;
+
 export function formatMemory(memoryMb: number) {
+  if (memoryMb === AUTOMATIC_MEMORY_MB) return "自动";
   if (memoryMb >= 1024) {
     const gigabytes = memoryMb / 1024;
     const value = Number.isInteger(gigabytes)

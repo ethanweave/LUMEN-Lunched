@@ -20,11 +20,15 @@ import {
   type FormEvent,
 } from "react";
 import {
+  AUTOMATIC_MEMORY_MB,
   formatDateTime,
   formatJava,
   formatMemory,
 } from "../instancePresentation";
-import { getErrorMessage } from "../lib/instanceApi";
+import {
+  getErrorMessage,
+  previewInstanceMemory,
+} from "../lib/instanceApi";
 import {
   addLocalJavaRuntime,
   getJavaRuntimes,
@@ -40,6 +44,7 @@ import type {
   Instance,
   InstanceInput,
   ManagedJava,
+  MemoryResolution,
   ModLoader,
   VanillaManifest,
 } from "../types";
@@ -89,9 +94,12 @@ export function InstanceFormDialog({
   const [versionPresets, setVersionPresets] = useState<string[]>([]);
   const [versionsLoading, setVersionsLoading] = useState(false);
   const [versionsError, setVersionsError] = useState<string | null>(null);
-  const [memoryGb, setMemoryGb] = useState(() =>
-    instance ? Math.min(16, Math.max(2, Math.round(instance.memoryMb / 1024))) : 4,
-  );
+  const memoryMb = instance?.memoryMb ?? AUTOMATIC_MEMORY_MB;
+  const [memoryPreview, setMemoryPreview] =
+    useState<MemoryResolution | null>(null);
+  const [memoryPreviewLoading, setMemoryPreviewLoading] = useState(false);
+  const [memoryPreviewError, setMemoryPreviewError] =
+    useState<string | null>(null);
   const [javaPath, setJavaPath] = useState(instance?.javaPath ?? "");
   const [javaRuntimes, setJavaRuntimes] = useState<ManagedJava[]>([]);
   const [javaLoading, setJavaLoading] = useState(false);
@@ -249,6 +257,49 @@ export function InstanceFormDialog({
   }, [minecraftVersion, modLoader]);
 
   useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const version = minecraftVersion.trim();
+    setMemoryPreview(null);
+    setMemoryPreviewError(null);
+    if (!version) {
+      setMemoryPreviewLoading(false);
+      return;
+    }
+    let active = true;
+    setMemoryPreviewLoading(true);
+    const timer = window.setTimeout(() => {
+      void previewInstanceMemory(mode === "edit" && instance ? instance.id : null, {
+        memoryMb,
+        minecraftVersion: version,
+        modLoader,
+        modLoaderVersion: modLoaderVersion.trim(),
+        javaPath: javaPath.trim(),
+      })
+        .then((resolution) => {
+          if (active) setMemoryPreview(resolution);
+        })
+        .catch((previewError) => {
+          if (active) setMemoryPreviewError(getErrorMessage(previewError));
+        })
+        .finally(() => {
+          if (active) setMemoryPreviewLoading(false);
+        });
+    }, 240);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [
+    instance?.id,
+    javaPath,
+    memoryMb,
+    minecraftVersion,
+    mode,
+    modLoader,
+    modLoaderVersion,
+  ]);
+
+  useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !submitting) onClose();
     };
@@ -302,7 +353,7 @@ export function InstanceFormDialog({
       await onSubmit({
         name: trimmedName,
         minecraftVersion: trimmedVersion,
-        memoryMb: memoryGb * 1024,
+        memoryMb,
         javaPath: trimmedJava,
         modLoader,
         modLoaderVersion: trimmedLoaderVersion,
@@ -582,26 +633,60 @@ export function InstanceFormDialog({
                   内存分配
                 </span>
               </div>
-              <span className="font-code text-[18px] font-semibold text-primary">
-                {formatMemory(memoryGb * 1024)}
+              <span className="font-code text-[15px] font-semibold text-primary">
+                {formatMemory(memoryMb)}
               </span>
             </div>
-            <input
-              type="range"
-              min={2}
-              max={16}
-              step={1}
-              value={memoryGb}
-              aria-label="实例内存分配"
-              aria-valuetext={formatMemory(memoryGb * 1024)}
-              onChange={(event) => setMemoryGb(Number(event.target.value))}
-              className="memory-slider mt-3 w-full cursor-pointer"
-            />
-            <div className="mt-1 flex justify-between">
-              <span className="meta">2 GB</span>
-              <span className="meta">推荐 4–8 GB</span>
-              <span className="meta">16 GB</span>
-            </div>
+            <p className="field-help mt-2">
+              {memoryMb === AUTOMATIC_MEMORY_MB
+                ? "启动前根据当前可用内存自动选择，无需手动调整。"
+                : "此实例沿用已保存的手动配置；新建实例默认自动分配。"}
+            </p>
+            {memoryPreviewLoading && (
+              <p className="field-help mt-1">正在按当前系统内存估算 Java 堆上限…</p>
+            )}
+            {!memoryPreviewLoading && memoryPreview && (
+              <>
+                <p className="field-help mt-1">
+                  预计 Java 堆{" "}
+                  <strong className="text-primary">
+                    {memoryPreview.heapMib > 0
+                      ? formatMemory(memoryPreview.heapMib)
+                      : "不可用"}
+                  </strong>
+                  {" · "}系统已用{" "}
+                  {formatMemory(
+                    Math.max(
+                      0,
+                      memoryPreview.snapshot.totalMb -
+                        memoryPreview.snapshot.availableMb,
+                    ),
+                  )}
+                  {" / "}总计 {formatMemory(memoryPreview.snapshot.totalMb)}
+                  {memoryPreview.source === "nativeJvmArgs"
+                    ? " · 已沿用版本原生参数"
+                    : memoryPreview.source === "instanceOverride"
+                      ? " · 手动值已在当前内存压力下校验"
+                      : ""}
+                </p>
+                {memoryPreview.errors[0] && (
+                  <p className="field-error mt-1">
+                    {memoryPreview.errors[0]}
+                  </p>
+                )}
+                {!memoryPreview.errors.length &&
+                  memoryPreview.warnings[0] && (
+                    <p className="field-help mt-1">
+                      {memoryPreview.warnings[0]}
+                    </p>
+                  )}
+              </>
+            )}
+            {!memoryPreviewLoading && memoryPreviewError && (
+              <p className="field-help mt-1">
+                实时预览暂不可用：{memoryPreviewError}；启动前仍会按最新系统内存重新校验。
+              </p>
+            )}
           </div>
 
           <div className="mt-5">

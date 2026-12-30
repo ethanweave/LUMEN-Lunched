@@ -1,5 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { InstanceInput, LauncherState } from "../types";
+import type {
+  InstanceInput,
+  LauncherState,
+  MemoryPreviewInput,
+  MemoryResolution,
+} from "../types";
 
 export function getLauncherState() {
   return invoke<LauncherState>("get_launcher_state");
@@ -23,6 +28,16 @@ export function deleteInstance(id: string) {
 
 export function selectInstance(id: string) {
   return invoke<LauncherState>("select_instance", { id });
+}
+
+export function previewInstanceMemory(
+  instanceId: string | null,
+  input: MemoryPreviewInput,
+) {
+  return invoke<MemoryResolution>("preview_instance_memory", {
+    instanceId,
+    input,
+  });
 }
 
 export function getErrorMessage(error: unknown) {

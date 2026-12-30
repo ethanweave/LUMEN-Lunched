@@ -5,6 +5,7 @@ mod instances;
 mod java;
 #[cfg(test)]
 mod launch_real_tests;
+pub mod memory;
 mod modloaders;
 mod modpacks;
 mod modrinth;
@@ -737,6 +738,21 @@ fn get_instance_modpack(
 }
 
 #[tauri::command]
+async fn preview_instance_memory(
+    instances: State<'_, InstanceManager>,
+    java: State<'_, JavaManager>,
+    game: State<'_, GameManager>,
+    instance_id: Option<String>,
+    input: memory::MemoryPreviewInput,
+) -> Result<memory::MemoryResolution, String> {
+    let existing = instance_id
+        .as_deref()
+        .map(|id| instances.resolve_instance(id))
+        .transpose()?;
+    game.preview_memory(existing, &input, &java).await
+}
+
+#[tauri::command]
 async fn check_modpack_updates(
     instances: State<'_, InstanceManager>,
     manager: State<'_, ModpackManager>,
@@ -975,6 +991,7 @@ pub fn run() {
             import_modpack_archive,
             list_installed_modpacks,
             get_instance_modpack,
+            preview_instance_memory,
             check_modpack_updates,
             update_modpack,
             export_modpack,
