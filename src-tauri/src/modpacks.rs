@@ -519,6 +519,7 @@ fn is_modpack_staging_job_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use crate::vanilla::download::sha1_bytes;
