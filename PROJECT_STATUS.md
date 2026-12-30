@@ -136,11 +136,14 @@
 - 版本原生 GC 参数在自动模式下保留，不叠加 LUMEN 的 G1 开关；多个 GC 选择开关或 `@argfile` 会拒绝启动。无原生策略时只注入标准 `-XX:+UseG1GC`，不默认使用调优 G1 或 ZGC。ZGC/分代 ZGC 的版本回退规则仅在 Resolver 内部预留，当前界面不暴露高级预设。
 - 启动日志记录最终堆、来源、Mod 数量与 Resolver 警告。Java 探测继续要求 Windows x64；32 位 Runtime 会在启动前被拒绝，Resolver 的 1 GiB 防御上限不构成 32 位启动能力声明。
 - 新增自动化测试覆盖动态预算与低内存错误、Mod 数量只警告、手动压力检查、原生堆与 GC 保留、保护上限接管、重复硬上限、`MaxRAMPercentage` 基准、初始堆冲突、现代 Mojang 组合策略、`@argfile` 拒绝、Java 版本 GC 回退、新实例预览及前端低内存状态。
-- 自动化与构建验证：Rust 全量目标测试执行 `189` 项，其中 `178 passed / 0 failed / 11 ignored`；文档测试 `0 passed / 0 failed`；前端 Vitest `6` 个文件、`22` 个用例全部通过；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`tsc --noEmit`、Vite Release 构建、`git diff --check` 与占位应用标识下的 `tauri build --no-bundle --ci` 均通过。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
+- 自动化与构建验证：Rust 全量目标测试执行 `189` 项，其中 `178 passed / 0 failed / 11 ignored`，并行套件连续 `3` 次通过；文档测试 `0 passed / 0 failed`；前端 Vitest `6` 个文件、`22` 个用例全部通过；`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`tsc --noEmit`、Vite Release 构建与 `git diff --check` 均通过。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
+- 已修复并行测试下本地 HTTP fixture 非阻塞流导致的偶发请求失败：接受连接后显式切换为阻塞读写并设置超时，避免完整套件竞态误报。
+- 使用仓库外更新私钥与正式公开 Microsoft 应用标识运行 `scripts/build-release.ps1 -IncludeInstaller -AllowUnsigned` 成功，生成 `v1.3.0` 便携 ZIP、NSIS Setup EXE、绑定 `1.3.0` 的 updater `.sig`、静态 `latest-1.3.0.json`、联合校验清单与完整第三方许可正文（`303` 个 Rust 包、`9` 个 npm 包、`205` 份去重正文）。
 - 真实桌面冒烟仅在隔离应用标识 `com.lumen.launcher.smoke.memory` 下进行：启动本地 Release EXE 并打开“新建实例”，确认快捷版本已显示 `26.4.1`、`26.4`、`26.3`、`26.2`；内存区域没有滑块，显示“自动”、当前系统已用/总内存与预计 Java 堆。异步预览实际返回 `4.8 GB` 和总计 `15.2 GB`，两次采样中的系统已用值分别为 `8.1 GB` 与 `7.9 GB`，并明确提示新实例预览尚未包含版本原生 JVM 参数。窗口正常关闭且 `lumen-launcher` 进程退出；正式 `%APPDATA%\com.lumen.launcher` 仍为 `4` 个文件且最新修改时间未变，隔离目录 `%APPDATA%\com.lumen.launcher.smoke.memory` 生成 `3` 个应用文件。该检查不代表真实 Minecraft 启动、Microsoft 正版账号登录或正式发行验收。
 - 真实 Minecraft 验收在隔离 `APPDATA` 中完成：Vanilla 1.21.1 无 Mod 实例以 `4864 MB · Automatic` 启动，实际 Java 参数唯一堆上限为 `-Xmx4864M`、无 `-Xms`、单一 `-XX:+UseG1GC`，随后正常停止；Forge 1.21.1 + Entity Culling 实例以 `5120 MB · Automatic` 启动，实际参数同样唯一 `-Xmx5120M`、无 `-Xms`、单一 G1，并确认 Forge 与 Entity Culling 加载后正常停止。两项测试均使用 `RuntimeProbe` 测试身份，不代表 Microsoft 正版账号登录验收；正式 `%APPDATA%\com.lumen.launcher` 未被修改。
 - 真实回归暴露了恢复监控在终态可见后才移除临时 `@argfile` 的清理窗口；已将临时文件删除移到终态提交之前，相关恢复监控测试连续 `30` 次通过。
 - 尚未完成真实 Microsoft 正版账号交互登录与受信任 Authenticode 签名；v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
+- 真实 `v1.2.0 → v1.3.0` 自动更新安装、重启与恢复验收在 GitHub Release 发布后单独执行并记录，不以本地构建或单元测试替代。
 
 ## 发行与签名状态
 
@@ -149,6 +152,10 @@
 - v1.1.0 便携目录：`outputs/LUMEN-Launcher-1.1.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.1.0-Windows-x64.zip`（`9,766,221` 字节，SHA-256 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`）；Setup EXE：`outputs/LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`（`6,280,179` 字节，SHA-256 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`）；校验清单：`outputs/SHA256SUMS-1.1.0.txt`。
 - v1.1.0 主 EXE：`31,956,480` 字节，SHA-256 `341a4ec85a0babd2aa1346b3a4900f2117e2999166a2b944a24238246fafe0f7`；ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致。Setup EXE 的 Authenticode 为 `NotSigned`，可单文件安装；便携 ZIP 的 EXE 与 DLL 必须保存在同一目录。
 - v1.2.0 发行物写入独立的 `LUMEN-Launcher-1.2.0-Windows-x64/`、Setup EXE、便携 ZIP、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup updater `.sig`；GitHub Release 同时上传版本化清单与同字节的 `latest.json` 资产供更新器解析，不覆盖 v1.0.0 或 v1.1.0 资产。
+- v1.3.0 发行物写入独立的 `LUMEN-Launcher-1.3.0-Windows-x64/`、`LUMEN-Launcher-1.3.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.3.0-Windows-x64.zip`、`SHA256SUMS-1.3.0.txt`、`latest-1.3.0.json` 与 Setup updater `.sig`；不覆盖任何历史资产。
+- v1.3.0 主 EXE 大小 `34,131,456` 字节，SHA-256 为 `1e0fb887f63b9571294d7e74c6bd71539ae6353d7eb78b6a4232ef508b9a576a`；便携 ZIP 大小 `10,442,533` 字节，SHA-256 为 `3a152a115771d5a01328eb14fb02ec04feb78b66ddb973d309537f81138c5a0a`；Setup EXE 大小 `6,598,566` 字节，SHA-256 为 `8fe53d2c2b7535b294d4deb71183989c62a932f58048de041df605a437c8c83a`；`latest-1.3.0.json` SHA-256 为 `f925d03a388ad0fcb7b231af7f089ba95d855bf089fd216bc4a47c5ef30b11e4`。
+- v1.3.0 主 EXE 与 Setup EXE 的文件版本和产品版本均为 `1.3.0`，Authenticode 均为 `NotSigned`；便携 ZIP 的 `7` 个文件与便携目录逐文件 SHA-256 及文件集一致；Setup updater 签名已用内嵌公钥验证，可信注释绑定 `version:1.3.0`，更新清单 URL 与 `.sig` 一致。
+- 历史 `v1.0.0`、`v1.1.0`、`v1.2.0` 便携 ZIP 与 Setup EXE 哈希复核通过，未被本轮构建修改。
 - v1.0.0 便携目录：`outputs/LUMEN-Launcher-1.0.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.0.0-Windows-x64.zip`；校验清单：`outputs/SHA256SUMS-1.0.0.txt`。
 - v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。
 - v1.0.0 仅发布未签名 Windows x64 便携包，未生成 MSI/NSIS 安装器；解压版 EXE 的 Authenticode 状态为 `NotSigned`，不得标记为已签名 Release。
