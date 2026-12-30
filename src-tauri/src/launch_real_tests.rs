@@ -22,18 +22,44 @@ async fn installs_forge_and_mod_and_launches_real_minecraft() {
     let java = JavaManager::new(root.clone());
     let game = GameManager::new(root);
     let state = instances.launcher_state().expect("launcher state");
-    let id = if let Some(existing) = state.instances.iter().find(|instance| {
-        instance.name.starts_with("Forge 验收 ")
-            && instance.mod_loader == "forge"
-            && instance.minecraft_version == "1.21.1"
-    }) {
-        existing.id.clone()
+    let existing = state
+        .instances
+        .iter()
+        .find(|instance| {
+            instance.name.starts_with("Forge 验收 ")
+                && instance.mod_loader == "forge"
+                && instance.minecraft_version == "1.21.1"
+        })
+        .map(|instance| {
+            (
+                instance.id.clone(),
+                instance.name.clone(),
+                instance.memory_mb,
+            )
+        });
+    let id = if let Some((id, name, memory_mb)) = existing {
+        if memory_mb != 0 {
+            instances
+                .update_instance(
+                    id.clone(),
+                    InstanceInput {
+                        name,
+                        minecraft_version: "1.21.1".into(),
+                        memory_mb: 0,
+                        java_path: String::new(),
+                        mod_loader: "forge".into(),
+                        mod_loader_version: "52.1.22".into(),
+                    },
+                )
+                .expect("enable automatic memory for Forge verification");
+        }
+        id
     } else {
         instances
             .create_instance(InstanceInput {
                 name: format!("Forge 验收 {}", std::process::id()),
                 minecraft_version: "1.21.1".into(),
-                memory_mb: 4096,
+                memory_mb: 0,
                 java_path: String::new(),
                 mod_loader: "forge".into(),
                 mod_loader_version: "52.1.22".into(),
@@ -61,6 +87,7 @@ async fn installs_forge_and_mod_and_launches_real_minecraft() {
     game.launch_without_events(&instances, &java, &id, isolated_identity())
         .await
         .expect("launch Forge");
+    assert_automatic_memory_log(&game);
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut verified = false;
     while Instant::now() < deadline {
@@ -90,10 +117,37 @@ async fn installs_forge_and_mod_and_launches_real_minecraft() {
         .map(|entry| entry.line.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    let _ = game.stop();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(verified, "Forge and JEI loading not confirmed\n{logs}");
-    println!("REAL FORGE MOD OK: {id}");
+    if !verified {
+        let _ = game.stop();
+        panic!("Forge and Entity Culling loading not confirmed\n{logs}");
+    }
+    hold_running_game(&game, "Forge 1.21.1").await;
+    assert!(game.stop().expect("stop Forge"));
+    let stop_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = game.snapshot().expect("game snapshot");
+        if terminal(&snapshot) {
+            assert_eq!(snapshot.status, "stopped");
+            assert!(snapshot.exit_code.is_some());
+            assert!(snapshot.ended_at.is_some());
+            break;
+        }
+        assert!(
+            Instant::now() < stop_deadline,
+            "Forge 1.21.1 停止超时：{}",
+            snapshot.status
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let final_logs = game
+        .recent_logs()
+        .iter()
+        .map(|entry| entry.line.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!final_logs.contains(TEST_ACCESS_TOKEN));
+    assert!(final_logs.contains("Minecraft 进程已由用户停止"));
+    println!("REAL FORGE AUTOMATIC MEMORY OK: {id}");
 }
 
 fn app_data_root() -> PathBuf {
@@ -121,6 +175,57 @@ fn terminal(snapshot: &GameLaunchSnapshot) -> bool {
     )
 }
 
+fn assert_automatic_memory_log(game: &GameManager) {
+    let logs = game.recent_logs();
+    let policy = logs
+        .iter()
+        .find(|entry| entry.line.starts_with("内存策略 · "))
+        .unwrap_or_else(|| {
+            panic!(
+                "真实启动日志缺少内存策略记录：{}",
+                logs.iter()
+                    .map(|entry| entry.line.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        });
+    assert!(
+        policy.line.contains(" · Automatic · "),
+        "真实启动没有使用自动内存策略：{}",
+        policy.line
+    );
+    assert!(
+        !policy.line.contains("Manual"),
+        "自动实例不应标记为手动内存：{}",
+        policy.line
+    );
+}
+
+async fn hold_running_game(game: &GameManager, label: &str) {
+    let hold_seconds = std::env::var("LUMEN_TEST_HOLD_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(180);
+    if hold_seconds == 0 {
+        return;
+    }
+    let snapshot = game.snapshot().expect("game snapshot");
+    println!(
+        "REAL LAUNCH HOLD: {label}, pid={:?}, seconds={hold_seconds}",
+        snapshot.pid
+    );
+    let hold_deadline = Instant::now() + Duration::from_secs(hold_seconds);
+    while Instant::now() < hold_deadline {
+        let current = game.snapshot().expect("game snapshot");
+        assert_eq!(
+            current.status, "running",
+            "{label} 在人工验收保持期间提前退出"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn probe_instance(
     game: &GameManager,
     instances: &InstanceManager,
@@ -128,6 +233,7 @@ async fn probe_instance(
     instance_id: &str,
     expected_version: &str,
     expected_java_major: u32,
+    expect_automatic_memory: bool,
 ) {
     let snapshot = game
         .launch_without_events(instances, java, instance_id, isolated_identity())
@@ -136,6 +242,9 @@ async fn probe_instance(
     assert_eq!(snapshot.version_id, expected_version);
     assert_eq!(snapshot.status, "running");
     assert!(snapshot.pid.is_some());
+    if expect_automatic_memory {
+        assert_automatic_memory_log(game);
+    }
 
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut saw_runtime_log = false;
@@ -199,26 +308,7 @@ async fn probe_instance(
         "Minecraft {expected_version} 应保持运行，而不是启动后立即崩溃"
     );
 
-    let hold_seconds = std::env::var("LUMEN_TEST_HOLD_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(180);
-    if hold_seconds > 0 {
-        println!(
-            "REAL LAUNCH HOLD: Minecraft {expected_version}, pid={:?}, seconds={hold_seconds}",
-            snapshot.pid
-        );
-        let hold_deadline = Instant::now() + Duration::from_secs(hold_seconds);
-        while Instant::now() < hold_deadline {
-            let current = game.snapshot().expect("game snapshot");
-            assert_eq!(
-                current.status, "running",
-                "Minecraft {expected_version} 在人工验收保持期间提前退出"
-            );
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
+    hold_running_game(game, &format!("Minecraft {expected_version}")).await;
 
     assert!(game.stop().expect("stop request"));
     let stop_deadline = Instant::now() + Duration::from_secs(20);
@@ -256,6 +346,69 @@ async fn probe_instance(
         snapshot.pid,
         final_logs.len()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "真实安装并启动 Vanilla 1.21.1，验证自动内存 Resolver"]
+async fn launches_real_vanilla_with_automatic_memory() {
+    const MINECRAFT_VERSION: &str = "1.21.1";
+    const INSTANCE_NAME: &str = "Vanilla 自动内存验收";
+    let root = app_data_root();
+    let instances = InstanceManager::new(root.clone());
+    let vanilla = VanillaManager::new(root.clone());
+    let java = JavaManager::new(root.clone());
+    let game = GameManager::new(root);
+    let input = InstanceInput {
+        name: INSTANCE_NAME.to_string(),
+        minecraft_version: MINECRAFT_VERSION.to_string(),
+        memory_mb: 0,
+        java_path: String::new(),
+        mod_loader: "vanilla".to_string(),
+        mod_loader_version: String::new(),
+    };
+    let state = instances.launcher_state().expect("launcher state");
+    let instance_id = if let Some(existing) = state
+        .instances
+        .iter()
+        .find(|instance| instance.name == INSTANCE_NAME)
+    {
+        instances
+            .update_instance(existing.id.clone(), input)
+            .expect("update Vanilla verification instance");
+        existing.id.clone()
+    } else {
+        instances
+            .create_instance(input)
+            .expect("create Vanilla verification instance")
+            .selected_instance_id
+            .expect("new instance selected")
+    };
+    let instance = instances
+        .resolve_instance(&instance_id)
+        .expect("resolve Vanilla verification instance");
+    let installed = vanilla
+        .instance_state(&instance)
+        .expect("Vanilla instance state")
+        .installed_versions
+        .iter()
+        .any(|version| version.version_id == MINECRAFT_VERSION);
+    if !installed {
+        let result = vanilla
+            .install_without_events(&instances, &instance_id, MINECRAFT_VERSION)
+            .await
+            .unwrap_or_else(|error| panic!("install Vanilla {MINECRAFT_VERSION}: {error}"));
+        assert_eq!(result.version_id, MINECRAFT_VERSION);
+    }
+    probe_instance(
+        &game,
+        &instances,
+        &java,
+        &instance_id,
+        MINECRAFT_VERSION,
+        21,
+        true,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,8 +455,8 @@ async fn launches_real_modern_and_legacy_vanilla_instances() {
         "缺少已安装的 1.5.2 旧版验证实例 {legacy_id}"
     );
 
-    probe_instance(&game, &instances, &java, &modern_id, "1.21.1", 21).await;
-    probe_instance(&game, &instances, &java, &legacy_id, "1.5.2", 8).await;
+    probe_instance(&game, &instances, &java, &modern_id, "1.21.1", 21, false).await;
+    probe_instance(&game, &instances, &java, &legacy_id, "1.5.2", 8, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
