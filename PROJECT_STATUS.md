@@ -2,8 +2,8 @@
 
 ## 当前基线
 
-- 产品基线版本：`1.1.0`。
-- 当前开发阶段：Phase 2 五页界面与 Phase 2.4A 可靠性修复已在 v1.1.0 收口，补齐更新日志恢复、长任务后台执行与取消、暂存清扫、严格静态检查、CI、离线许可证和可重复发布工具；v1.1.0 提供未签名 Windows x64 Setup EXE 与便携 ZIP。GitHub Release 资产状态以仓库 Releases 为准。
+- 产品基线版本：`1.2.0`。
+- 当前开发阶段：在 Phase 2 五页界面与 Phase 2.4A 可靠性修复基础上，v1.2.0 修正动态 Minecraft 版本列表与 Java 25 入口，并接入带签名校验、进度与显式安装确认的 Tauri 自动更新。v1.2.0 提供 Windows x64 Setup EXE、便携 ZIP、校验清单与静态更新清单；Windows Authenticode 仍未签名。GitHub Release 资产状态以仓库 Releases 为准。
 - 当前界面包含实例、Mods、整合包、下载与设置五个主页面。
 - 当前源码没有新增 Mock 页面或演示实例；首次启动的实例库为空。
 - 既有 0.9.0、0.10.0、0.10.0-final 与 0.10.0-Phase2 发行包仅作为不可变历史交付，不应覆盖。
@@ -106,10 +106,24 @@
 - `git diff --check` 通过，仅报告 Git 的 LF/CRLF 工作区转换提示。
 - `scripts\generate-third-party-licenses.ps1` 已在隔离输出目录成功生成 294 个 Rust 包、7 个前端生产依赖、202 份规范化许可正文；5 份上游回退正文已固定在 `licenses/upstream/` 并校验规范化 SHA-256，生成过程不再调用网络。
 - `scripts\build-release.ps1 -IncludeInstaller` 生成并核验 v1.1.0 便携 ZIP、单文件 NSIS Setup EXE 与联合校验清单；正式构建默认要求证书存储中的可信 Code Signing 证书、`signtool.exe` 与验证为 `Valid` 的 Authenticode 结果。本机没有可信证书，因此本次明确使用 `-AllowUnsigned`；两个 EXE 的 Authenticode 均为 `NotSigned`，未将其描述为已签名构建。
-- `.github/workflows/ci.yml` 已加入 Windows CI 的前端测试、TypeScript、Vite、fmt、Clippy 严格模式、Rust 测试、离线许可证生成、Tauri Release、发布脚本预演与空白检查；当前尚未通过远程 GitHub Actions runner 实际运行。
+- `.github/workflows/ci.yml` 已加入 Windows CI 的前端测试、TypeScript、Vite、fmt、Clippy 严格模式、Rust 测试、离线许可证生成、Tauri Release、发布脚本预演与空白检查；v1.1.0 发布提交后的 `main` 提交 `4db0172` 已在远程 Windows runner 完整通过（run `52736823926`）。
 - 当前工作区源码已在隔离 `APPDATA` 中使用真实 Java 与 `RuntimeProbe` 测试身份启动并正常停止 Vanilla 1.21.1 与 1.5.2，确认真实进程创建、运行日志和停止链路；该测试不经过 Tauri 桌面外壳，不能替代正版账号或发行包验收。
 - 当前源码的 Forge 1.21.1 真实回归未完成：官方安装器下载链路实测约 5 KB/s，20 秒仅收到 98,304 / 9,105,353 字节；未将尝试结果记录为通过。
 - 完整业务页面与主题回归沿用上方 v1.0.0 与 Phase 2.4A 记录；当前源码此前已完成隔离构建 EXE 的桌面外壳启动/关闭冒烟。v1.1.0 完成了 TypeScript、Vite、Rust、Tauri Release 与 NSIS Setup EXE 构建，但未再次操作桌面窗口；真实 Microsoft 正版账号交互登录与可信 Authenticode 签名仍未完成。
+
+### v1.2.0 版本兼容与自动更新
+
+- 新建实例弹窗不再硬编码 `1.21.4 / 1.21.1 / 1.20.6 / 1.20.4` 且默认 `1.21.1`；现在从 `get_vanilla_manifest` 读取 Mojang 官方清单，按 `releaseTime` 生成最近 4 个正式版快捷项并默认最新正式版，同时保留手动输入快照或任意历史版本。清单读取失败时显示明确错误且不阻止手动输入。
+- 设置页 Java Runtime 安装入口补齐 Java 25，与后端 `official_component_for_major(25) = java-runtime-epsilon` 及 2026 年号版本所需主版本一致。
+- Vanilla 下载页搜索占位示例改为跟随当前清单的 `latestRelease`，不再固定显示旧版本号。
+- 新增 `InstanceDialogs` 与 `JavaRuntimePanel` 前端回归测试，覆盖动态版本、默认最新正式版、手动版本不被异步结果覆盖、Java 25 安装入口；Modrinth 约束测试增加 `26.4.1` 版本号断言。
+- 自动更新接入 Tauri 官方 updater 与 process 插件；启动后静默检查 `https://github.com/ethanweave/LUMEN-Lunched/releases/latest/download/latest.json`，发现新版本时通过现有 Toast 提示，并在设置页“应用信息”显示版本说明、下载进度与安装按钮。
+- 更新检查设置 30 秒超时，下载安装设置 15 分钟总超时；下载期间显示分段累计字节和百分比。启动中、已运行或进程状态尚未从磁盘恢复时禁止安装，避免更新与应用游戏生命周期重叠。
+- 更新包使用仓库外保存的 Tauri 更新私钥签名，应用只内嵌公钥；`requireSignedVersion` 强制签名中的版本与清单一致，防止未签名包或旧包降级替换。私钥不写入仓库、日志或发行包。
+- 更新签名与应用 EXE 的 Windows Authenticode 签名相互独立；本机仍无受信任代码签名证书，因此 v1.2.0 的 EXE 与 Setup EXE 仍为 `NotSigned`，没有把 updater 签名描述为 Authenticode 签名。
+- v1.1.0 及更早版本没有更新器，无法通过该机制原地升级，必须先手动安装一次 v1.2.0；后续 v1.2.x/更高版本才会检查并安装更新。当前尚无晚于 v1.2.0 的真实版本，因此跨版本真实更新安装与重启验收要在首个后续版本发布时执行；现有自动化测试只验证客户端状态、超时参数和签名产物链路，不能替代该真实验收。
+- 构件验证：前端 `6` 个测试文件、`18` 个用例通过；Rust 全量目标测试 `156 passed / 0 failed / 10 ignored`；真实 Mojang 清单测试确认 `26.4.1` 可规划 `65` 个库与 `5404` 个资源；TypeScript、Vite、Clippy `-D warnings`、fmt、Tauri Release 构建均通过。
+- 发布脚本新增升级包签名、绑定版本的 `.sig`、静态 `latest.json` 与联合校验；许可证语料更新为 `303` 个 Rust 外部包、`9` 个前端生产依赖与 `205` 份去重正文。
 
 ## 发行与签名状态
 
@@ -117,6 +131,7 @@
 - v1.0.0 资产仍对应 `main` 的 `94ef1ad` 提交并保持不可变；v1.1.0 使用独立提交、标签和发行物，不原地覆盖 `v1.0.0`。
 - v1.1.0 便携目录：`outputs/LUMEN-Launcher-1.1.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.1.0-Windows-x64.zip`（`9,766,221` 字节，SHA-256 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`）；Setup EXE：`outputs/LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`（`6,280,179` 字节，SHA-256 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`）；校验清单：`outputs/SHA256SUMS-1.1.0.txt`。
 - v1.1.0 主 EXE：`31,956,480` 字节，SHA-256 `341a4ec85a0babd2aa1346b3a4900f2117e2999166a2b944a24238246fafe0f7`；ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致。Setup EXE 的 Authenticode 为 `NotSigned`，可单文件安装；便携 ZIP 的 EXE 与 DLL 必须保存在同一目录。
+- v1.2.0 发行物写入独立的 `LUMEN-Launcher-1.2.0-Windows-x64/`、Setup EXE、便携 ZIP、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup updater `.sig`；GitHub Release 同时上传版本化清单与同字节的 `latest.json` 资产供更新器解析，不覆盖 v1.0.0 或 v1.1.0 资产。
 - v1.0.0 便携目录：`outputs/LUMEN-Launcher-1.0.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.0.0-Windows-x64.zip`；校验清单：`outputs/SHA256SUMS-1.0.0.txt`。
 - v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。
 - v1.0.0 仅发布未签名 Windows x64 便携包，未生成 MSI/NSIS 安装器；解压版 EXE 的 Authenticode 状态为 `NotSigned`，不得标记为已签名 Release。
@@ -131,6 +146,6 @@
 ## 当前边界
 
 - 不支持 NeoForge、CurseForge、离线账号、自定义认证服务器、内置 Client Secret 或游戏内自动登录。
-- 不提供跨 Minecraft 版本或跨 Loader 整合包迁移、云端同步、自动更新通道或跨会话日志分析。
+- 不提供跨 Minecraft 版本或跨 Loader 整合包迁移、云端同步、Beta/自定义更新通道、强制静默安装或更新回滚界面。
 - 当前不包含资源包、Shader、世界存档或独立实例概览详情页。
 - 下载页处理 Vanilla 安装任务，不提供全局暂停、历史下载队列或跨重启继续下载。

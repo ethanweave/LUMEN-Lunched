@@ -29,7 +29,7 @@ interface JavaRuntimePanelProps {
   onNotify: (message: string, detail?: string) => void;
 }
 
-const DOWNLOADABLE_MAJORS = [8, 17, 21] as const;
+const DOWNLOADABLE_MAJORS = [8, 17, 21, 25] as const;
 
 function isTauriRuntime() {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

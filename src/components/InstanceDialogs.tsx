@@ -15,6 +15,7 @@ import {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   useEffect,
+  useRef,
   useState,
   type FormEvent,
 } from "react";
@@ -33,15 +34,38 @@ import {
   listForgeLoaders,
   listQuiltLoaders,
 } from "../lib/modApi";
+import { getVanillaManifest } from "../lib/vanillaApi";
 import type {
   FabricLoaderSummary,
   Instance,
   InstanceInput,
   ManagedJava,
   ModLoader,
+  VanillaManifest,
 } from "../types";
 
-const versionPresets = ["1.21.4", "1.21.1", "1.20.6", "1.20.4"];
+const VERSION_PRESET_LIMIT = 4;
+
+function buildVersionPresets(manifest: VanillaManifest) {
+  const releases = manifest.versions
+    .filter((version) => version.type === "release")
+    .sort((left, right) =>
+      right.releaseTime.localeCompare(left.releaseTime),
+    );
+  const seen = new Set<string>();
+  const presets: string[] = [];
+  for (const candidate of [
+    manifest.latestRelease,
+    ...releases.map((version) => version.id),
+  ]) {
+    const version = candidate.trim();
+    if (!version || seen.has(version)) continue;
+    seen.add(version);
+    presets.push(version);
+    if (presets.length === VERSION_PRESET_LIMIT) break;
+  }
+  return presets;
+}
 
 interface InstanceFormDialogProps {
   mode: "create" | "edit";
@@ -59,8 +83,12 @@ export function InstanceFormDialog({
   const isEdit = mode === "edit" && instance;
   const [name, setName] = useState(instance?.name ?? "");
   const [minecraftVersion, setMinecraftVersion] = useState(
-    instance?.minecraftVersion ?? "1.21.1",
+    instance?.minecraftVersion ?? "",
   );
+  const versionTouchedRef = useRef(Boolean(instance));
+  const [versionPresets, setVersionPresets] = useState<string[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [versionsError, setVersionsError] = useState<string | null>(null);
   const [memoryGb, setMemoryGb] = useState(() =>
     instance ? Math.min(16, Math.max(2, Math.round(instance.memoryMb / 1024))) : 4,
   );
@@ -82,6 +110,31 @@ export function InstanceFormDialog({
   );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    setVersionsLoading(true);
+    setVersionsError(null);
+    void getVanillaManifest(false)
+      .then((manifest) => {
+        if (!active) return;
+        const presets = buildVersionPresets(manifest);
+        setVersionPresets(presets);
+        if (mode === "create" && !versionTouchedRef.current && presets[0]) {
+          setMinecraftVersion(presets[0]);
+        }
+      })
+      .catch((loadError) => {
+        if (active) setVersionsError(getErrorMessage(loadError));
+      })
+      .finally(() => {
+        if (active) setVersionsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode]);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -287,6 +340,7 @@ export function InstanceFormDialog({
       : preferredLoaders;
 
   function updateMinecraftVersion(nextVersion: string) {
+    versionTouchedRef.current = true;
     if (nextVersion !== minecraftVersion && modLoader !== "vanilla") {
       setModLoaderVersion("");
     }
@@ -373,13 +427,17 @@ export function InstanceFormDialog({
                 value={minecraftVersion}
                 onChange={(event) => updateMinecraftVersion(event.target.value)}
                 maxLength={64}
-                placeholder="1.21.1"
+                placeholder={
+                  versionsLoading
+                    ? "正在获取最新正式版…"
+                    : (versionPresets[0] ?? "输入版本号")
+                }
                 list="lumen-minecraft-versions"
                 autoComplete="off"
                 className="input"
               />
               <span className="field-help">
-                安装时验证版本并下载所需文件。
+                启动和安装时会按 Mojang 官方清单验证版本并下载所需文件。
               </span>
             </label>
           </div>
@@ -390,23 +448,39 @@ export function InstanceFormDialog({
             ))}
           </datalist>
 
-          <div
-            className="segmented mt-3 flex-wrap"
-            role="group"
-            aria-label="常用版本"
-          >
-            {versionPresets.map((version) => (
-              <button
-                key={version}
-                type="button"
-                onClick={() => updateMinecraftVersion(version)}
-                aria-pressed={minecraftVersion === version}
-                className="segmented-item font-code"
-              >
-                {version}
-              </button>
-            ))}
-          </div>
+          {versionPresets.length > 0 && (
+            <div
+              className="segmented mt-3 flex-wrap"
+              role="group"
+              aria-label="常用版本"
+            >
+              {versionPresets.map((version) => (
+                <button
+                  key={version}
+                  type="button"
+                  onClick={() => updateMinecraftVersion(version)}
+                  aria-pressed={minecraftVersion === version}
+                  className="segmented-item font-code"
+                >
+                  {version}
+                </button>
+              ))}
+            </div>
+          )}
+          {versionsLoading && versionPresets.length === 0 && (
+            <p className="field-help mt-2 flex items-center gap-2">
+              <LoaderCircle size={13} className="animate-spin" />
+              正在同步 Mojang 正式版本清单…
+            </p>
+          )}
+          {versionsError && (
+            <p className="field-error mt-2 flex items-start gap-2">
+              <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+              <span>
+                版本清单同步失败，仍可手动输入版本号：{versionsError}
+              </span>
+            </p>
+          )}
 
           <div className="mt-4 rounded-[var(--radius-medium)] border border-border bg-sunken p-4">
             <div className="flex items-center gap-2">

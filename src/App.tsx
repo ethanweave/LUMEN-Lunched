@@ -47,6 +47,7 @@ import {
   systemPrefersReducedMotion,
   type ThemeMode,
 } from "./lib/theme";
+import { useLauncherUpdate } from "./lib/useLauncherUpdate";
 import type {
   AccountState,
   GameLaunchSnapshot,
@@ -174,6 +175,13 @@ export default function App() {
     gameSnapshot && isGameActiveStatus(gameSnapshot.status)
       ? gameSnapshot.instanceId
       : null;
+  const launcherUpdate = useLauncherUpdate({
+    installBlocked:
+      !gameEventsReady ||
+      Boolean(runningInstanceId) ||
+      pendingLaunchInstanceId !== null,
+  });
+  const notifiedUpdateVersionRef = useRef<string | null>(null);
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -207,6 +215,25 @@ export default function App() {
       invoke("show_main_window"),
     );
   }, []);
+
+  useEffect(() => {
+    const version = launcherUpdate.state.availableVersion;
+    if (
+      launcherUpdate.state.phase !== "available" ||
+      !version ||
+      notifiedUpdateVersionRef.current === version
+    ) {
+      return;
+    }
+    notifiedUpdateVersionRef.current = version;
+    notifyRef.current(
+      `发现 LUMEN v${version}`,
+      "可在“设置 → 应用信息”中下载并安装更新",
+    );
+  }, [
+    launcherUpdate.state.availableVersion,
+    launcherUpdate.state.phase,
+  ]);
 
   function commitGameSnapshot(next: GameLaunchSnapshot | null) {
     if (!next) {
@@ -756,6 +783,12 @@ export default function App() {
                   instances={launcherState.instances}
                   onAccountStateChange={setAccountState}
                   onNotify={notify}
+                  launcherUpdate={launcherUpdate}
+                  gameBlockingInstall={
+                    !gameEventsReady ||
+                    Boolean(runningInstanceId) ||
+                    pendingLaunchInstanceId !== null
+                  }
                 />
               )}
             </div>

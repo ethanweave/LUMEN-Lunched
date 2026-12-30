@@ -2,17 +2,17 @@
 
 LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、Rust、React、TypeScript 与 Tailwind CSS 构建。界面采用中性色设计体系和 Windows 系统字体，提供实例、Mods、整合包、下载与设置五个主页面。
 
-当前源码以 **1.1.0** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.1.0 补齐了更新崩溃恢复、长任务后台执行与取消、暂存清扫、严格静态检查、可重复发布工具、离线许可证语料和单文件 Windows 安装器。0.10.0 与 1.0.0 发行包均作为不可变历史交付保留；v1.1.0 提供未签名的 Windows x64 Setup EXE 与便携 ZIP。
+当前源码以 **1.2.0** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补齐 Java 25 安装入口，并接入带签名校验的 Tauri 自动更新链路。v1.2.0 起，使用 NSIS 安装版的可信用户会在后续版本发布时收到更新提示并可从设置页安装；v1.1.0 及更早版本没有更新器，需要手动安装一次 v1.2.0。历史 0.10.0、1.0.0 与 1.1.0 发行包继续作为不可变交付保留。
 
 ## 五个主页面
 
 | 页面 | 已实现内容 |
 | --- | --- |
-| 实例 | 空实例库起步，创建、编辑、删除、搜索、按加载器筛选与排序；每个实例独立保存 Minecraft 版本、内存、Java 与加载器配置；卡片展示真实运行状态并可直接启动。 |
+| 实例 | 空实例库起步，创建、编辑、删除、搜索、按加载器筛选与排序；新建实例的快捷版本从 Mojang 官方清单动态读取最近正式版并默认最新版本，也可手动输入快照或旧版本；每个实例独立保存 Minecraft 版本、内存、Java 与加载器配置；卡片展示真实运行状态并可直接启动。 |
 | Mods | 绑定当前实例的 Minecraft 版本与加载器；管理 Fabric、Quilt、Forge 安装；从 Modrinth 搜索、检查依赖与兼容性、校验文件、安装、启用、禁用和删除 Mod。 |
 | 整合包 | 浏览与筛选 Modrinth 整合包；安装时创建独立实例；导入本地 `.mrpack`；检查更新并保留存档和自定义文件；导出现有实例为 `.mrpack`。 |
 | 下载 | 从 Mojang 官方版本清单筛选、搜索版本；安装到选定实例；显示真实安装进度，支持取消、复验与缺失文件修复。 |
-| 设置 | Light、Dark、System 三种主题模式；界面动效与 Windows 减少动态效果；Microsoft 账号管理；Java Runtime 检测、添加、安装与删除；应用版本和本地数据目录。 |
+| 设置 | Light、Dark、System 三种主题模式；界面动效与 Windows 减少动态效果；Microsoft 账号管理；Java Runtime 检测、添加、安装与删除；应用版本、签名更新检查/下载/安装和本地数据目录。 |
 
 账号状态同时显示在标题栏和设置页。启动游戏后，启动窗口负责显示真实阶段、实时日志、进程状态与退出诊断，不另设模拟页面。
 
@@ -39,6 +39,7 @@ LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、
 - Java 探测会实际执行 `java.exe -XshowSettings:properties -version`，读取完整版本、主版本、架构与 Vendor，并拒绝不兼容的 32 位或非 x64 Runtime。
 - 自动检测 PATH、`JAVA_HOME` 与常见系统目录；支持添加本地 Java，仅移除记录而不删除用户文件。
 - 根据版本 JSON 的 `javaVersion.majorVersion` 选择受管 Runtime；优先从 Mojang 官方 Runtime Manifest 下载 Windows x64 组件，没有官方映射时使用 Eclipse Adoptium Temurin fallback。
+- 设置页可一键安装 Java 8、17、21 与 25 独立 Runtime；当前 2026 年号 Minecraft 版本所需的 Java 25 与后端 `java-runtime-epsilon` 映射保持一致。
 - Runtime 下载包含声明大小校验、SHA-1 校验、暂存目录实测、原子提交、取消清理与重启状态恢复。被实例引用的 Runtime 或正在安装的 Runtime 不能删除。
 - Java Runtime 的兼容安装命令与删除命令共享运行时操作保护；Prism 实例导入也使用同一保护，禁止与游戏启动或 Java 维护并发执行。
 - 启动前校验客户端 JAR、Libraries、Assets、旧版 Resources、Natives、加载器 profile 与已启用 Mod；可恢复的缺失或损坏会复用现有下载器修复并再次复验。
@@ -64,11 +65,19 @@ LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、
 - 异常退出或启动失败时，诊断会归档会话日志、Minecraft 崩溃报告、`latest.log`、`debug.log` 与适用的加载器日志，区分内存不足、图形驱动、Mod 加载器、Java 兼容性、一般 Java 异常与非零退出。
 - 启动窗口支持复制当前日志、打开会话日志、诊断目录与崩溃报告，并支持重新启动、收起窗口和显式停止游戏。
 
+## 自动更新
+
+- 桌面版启动时会静默检查 GitHub Releases 的 `latest.json`；发现新版本后在现有 Toast 中提示，并可在“设置 → 应用信息”查看版本说明、下载进度和安装入口。更新不会强制安装。
+- 更新包必须通过内嵌公钥的 Tauri minisign 签名校验，`requireSignedVersion` 同时要求签名绑定的版本与清单一致，拒绝未签名、被替换或伪造降级的更新包。该签名与应用 EXE 的 Windows Authenticode 签名是两套独立机制。
+- 下载采用 15 分钟总超时并显示累计进度；安装会启动被动模式 NSIS 安装器并自动重启 LUMEN。启动中、运行中或游戏状态尚未从磁盘恢复时禁止安装，避免覆盖更新与游戏生命周期交叠。
+- v1.2.0 安装包及后续版本的更新私钥只保存在仓库外并使用用户级加密保护；仓库只包含公钥。丢失私钥或保护密码后无法再向既有用户签名发布后续更新，因此必须单独安全备份。
+- 当前尚未发布后续于 v1.2.0 的真实更新包，因此跨版本实际下载、安装和重启回归需要在首个 v1.2.x 后续版本发布时执行；单元测试与本地构建只能验证状态、超时和签名产物生成，不能替代该真实验收。
+
 ## 技术架构
 
 | 层 | 实现 |
 | --- | --- |
-| 桌面容器 | Tauri 2、single-instance plugin、dialog plugin |
+| 桌面容器 | Tauri 2、single-instance、dialog、process 与 updater plugin |
 | 原生后端 | Rust、Tokio、Reqwest |
 | 前端 | React 19、TypeScript 5、Tailwind CSS 4、Vite 7 |
 | 图标 | Lucide React |
@@ -157,6 +166,13 @@ $env:LUMEN_MICROSOFT_CLIENT_ID = "<LUMEN_APPLICATION_ID>"
 
 该值由构建环境管理，不得替换为其他启动器的应用标识；文档和 CLI 不记录具体值。
 
+更新包另使用 Tauri updater 签名，不含在 Microsoft 标识或 Windows Authenticode 证书中。发行构建环境必须提供私钥与其保护密码，脚本不会把私钥写入仓库或输出：
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = "<UPDATER_PRIVATE_KEY_PATH_OR_CONTENT>"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<UPDATER_PRIVATE_KEY_PASSWORD>"
+```
+
 正式构建默认要求可用的受信任代码签名证书。证书必须已安装到 `CurrentUser\My` 或 `LocalMachine\My`，带私钥、未过期并具备 Code Signing EKU；通过环境变量提供其公开 SHA-1 指纹：
 
 ```powershell
@@ -166,33 +182,34 @@ $env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
 
 脚本会定位 `signtool.exe`（也可用 `LUMEN_SIGNTOOL_PATH` 指定），使用 SHA-256 与 RFC 3161 时间戳（可用 `LUMEN_TIMESTAMP_URL` 覆盖）签名，并在打包前要求 `Get-AuthenticodeSignature` 返回 `Valid`。仅在明确制作本地未签名构建时才可传入 `-AllowUnsigned`；不得把该构建说成已签名公开 Release。`-DryRun` 不执行签名或构建。
 
-传入 `-IncludeInstaller` 时，脚本会先生成并校验主程序，使用 Tauri NSIS 重新封装单文件 Setup EXE，再与便携 ZIP 一并写入 `outputs/` 和联合校验文件。当前环境没有可信代码签名证书，因此 v1.1.0 的两个公开 EXE 均明确标记为未签名。
+传入 `-IncludeInstaller` 时，脚本会先生成并校验主程序，使用 Tauri NSIS 封装单文件 Setup EXE，在 Authenticode 处理之后重新生成绑定应用版本的 updater `.sig`，并写出静态 `latest.json`、便携 ZIP 与联合校验文件。当前环境没有可信代码签名证书，因此 v1.2.0 的 EXE 与 Setup EXE 仍明确标记为 Windows Authenticode `NotSigned`；这不影响独立校验的 Tauri 更新包签名。
 
 ## 发行与签名
 
-- v1.1.0 当前发行物为可直接下载运行的 `LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`、便携包 `LUMEN-Launcher-1.1.0-Windows-x64.zip`、未压缩便携目录与 `SHA256SUMS-1.1.0.txt`；GitHub Release 同时提供上述文件。
+- v1.2.0 发行物为可直接下载运行的 `LUMEN-Launcher-1.2.0-Windows-x64-Setup.exe`、便携包 `LUMEN-Launcher-1.2.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup EXE 的 updater `.sig`。GitHub Release 同时保留版本化清单并上传同字节的 `latest.json`；程序固定从 `releases/latest/download/latest.json` 检查更新。
 - v1.1.0 Setup EXE 是 NSIS 单文件安装器，无需单独下载 WebView2Loader.dll；便携 ZIP 解压后需保持 `lumen-launcher.exe` 与 `WebView2Loader.dll` 同目录。
-- 当前仓库和环境没有受信任的 Windows 代码签名证书，v1.1.0 便携 EXE 与 Setup EXE 的 Authenticode 状态均为 `NotSigned`。不得把该版本描述为已签名 Release。
+- 当前仓库和环境没有受信任的 Windows 代码签名证书，v1.2.0 便携 EXE 与 Setup EXE 的 Authenticode 状态均为 `NotSigned`。Tauri updater 签名正常启用且拒绝未签名或版本不匹配的更新包，但不得把该版本描述为已通过 Authenticode 签名。
+- v1.1.0 历史发行物保留为 `LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.1.0-Windows-x64.zip`、便携目录与 `SHA256SUMS-1.1.0.txt`，不覆盖、不修改；其 Setup EXE 的 SHA-256 为 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`，便携 ZIP 的 SHA-256 为 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`。
 - v1.0.0 历史发行物保留为 `LUMEN-Launcher-1.0.0-Windows-x64/`、`LUMEN-Launcher-1.0.0-Windows-x64.zip` 与 `SHA256SUMS-1.0.0.txt`，不覆盖、不修改。
 - v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。
 - v1.0.0 EXE 文件版本与产品版本均为 `1.0.0`，已确认内嵌 LUMEN 公开 Microsoft 应用标识；便携包内附带完整锁定依赖许可正文、WebView2 许可、README 与校验说明。
 - v1.0.0 仅包含未签名便携包，未生成 MSI/NSIS 安装器；该历史事实保持不变。
 - 历史 0.10.0/Phase 2 交付物继续使用 `LUMEN-Launcher-0.10.0-Phase2-Windows-x64*` 与 `SHA256SUMS-0.10.0-Phase2.txt`，其 `9,532,791` 字节 ZIP、`0.10.0` 版本与 `NotSigned` 状态保持不变。
 - `outputs/` 中既有的 0.9.0、0.10.0、0.10.0-final 与 0.10.0-Phase2 发行物属于不可变历史交付，不应覆盖或原地改写。
-- `scripts\build-release.ps1` 会校验 `package.json`、`src-tauri\Cargo.toml` 与 `src-tauri\tauri.conf.json` 版本一致，要求构建环境提供 `LUMEN_MICROSOFT_CLIENT_ID`，默认强制 trusted Authenticode 签名并验证 `Valid`，先写入 `work/` 暂存目录，全部构建、签名、许可与打包成功后才移入 `outputs/`，并拒绝覆盖已有产物。`-IncludeInstaller` 额外生成并验证 NSIS Setup EXE；失败时只清理本次创建的暂存或未发布产物；只有显式 `-AllowUnsigned` 才跳过签名门禁。
-- `scripts\generate-third-party-licenses.ps1` 按 Windows x64 锁定依赖生成完整许可正文；当前基线覆盖 294 个 Rust 外部包、7 个前端生产依赖与 202 份规范化去重正文。缺失许可文件的 5 份上游回退正文已固定在 `licenses/upstream/`，生成过程校验规范化正文 SHA-256 且不访问网络。
+- `scripts\build-release.ps1` 会校验 `package.json`、`src-tauri\Cargo.toml` 与 `src-tauri\tauri.conf.json` 版本一致，要求构建环境提供 `LUMEN_MICROSOFT_CLIENT_ID`，`-IncludeInstaller` 还要求 `TAURI_SIGNING_PRIVATE_KEY`；默认强制 trusted Authenticode 签名并验证 `Valid`，先写入 `work/` 暂存目录，全部构建、签名、许可与打包成功后才移入 `outputs/`，并拒绝覆盖已有产物。Setup EXE 的 updater 签名总是由同一私钥重新生成，清单签名与安装器字节及版本绑定；失败时只清理本次创建的暂存或未发布产物；只有显式 `-AllowUnsigned` 才跳过 Authenticode 签名门禁。
+- `scripts\generate-third-party-licenses.ps1` 按 Windows x64 锁定依赖生成完整许可正文；当前基线覆盖 303 个 Rust 外部包、9 个前端生产依赖与 205 份规范化去重正文。缺失许可文件的 5 份上游回退正文已固定在 `licenses/upstream/`，生成过程校验规范化正文 SHA-256 且不访问网络。
 - 发布脚本生成并核验本机发行资产，但不会自行创建 Git 提交、标签或 GitHub Release；正式发布前仍需确认目标版本与同名资产未被发布或覆盖。
 
 ## 当前边界
 
 - 不支持 NeoForge、CurseForge 与其他加载器生态。
-- Windows 安装器当前只提供 NSIS Setup EXE，不提供 MSI；安装器与便携包均未进行 Authenticode 签名。
+- Windows 安装器当前只提供 NSIS Setup EXE，不提供 MSI；安装器与便携包均未进行 Authenticode 签名，但 Tauri updater 包签名强制启用。
 - 整合包更新期间切换 Forge Loader 的安装器，以及 Fabric/Quilt Loader、前置 Vanilla 下载、元数据读取和依赖下载复用同一取消令牌；取消后会释放操作锁并恢复更新前的实例状态。
 - 真实 Microsoft 正版账号交互登录与受信任 Authenticode 签名仍需要外部凭据或证书及人工操作，自动化测试不能替代。
 - 不支持跨 Minecraft 版本或跨加载器原地迁移整合包，也不支持整合包自动备份的一键恢复界面。
 - 当前交付不包含资源包、Shader、世界存档或独立概览详情页；Mods、整合包、下载、账号、Java 与诊断能力分别位于现有页面和启动窗口。
 - 不支持离线账号、自定义认证服务器、内置 Client Secret 或游戏内自动登录。
-- 不支持云端同步、跨设备迁移、实例通用导入、自动更新通道，或跨会话日志搜索与崩溃趋势图。
+- 不支持云端同步、跨设备迁移、实例通用导入、Beta/自定义更新通道、强制静默安装、更新回滚界面，或跨会话日志搜索与崩溃趋势图。
 - 下载页当前处理 Vanilla 安装任务，不提供全局暂停、历史任务队列或跨重启继续下载。
 
 ## 许可

@@ -4226,6 +4226,8 @@ side="BOTH"
         assert!(!version_matches_constraint("1.22.0", "~1.21.1").unwrap());
         assert!(version_matches_constraint("1.21.3", "1.21.x").unwrap());
         assert!(!version_matches_constraint("1.20.4", "1.21.x").unwrap());
+        assert!(version_matches_constraint("26.4.1", ">=26.4").unwrap());
+        assert!(!version_matches_constraint("26.4.1", "<26.4").unwrap());
         assert!(version_matches_constraint("0.20.1", ">=0.15.0 <0.30.0").unwrap());
         assert!(version_matches_constraint("0.20.1", ">=0.30.0 || >=0.15.0 <0.25.0").unwrap());
         assert!(version_matches_constraint("1.21.1", "*").unwrap());

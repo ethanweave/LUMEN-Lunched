@@ -9,8 +9,10 @@ import {
 } from "lucide-react";
 import type { ThemeMode } from "../lib/theme";
 import type { AccountState, ManagedInstance } from "../types";
+import type { LauncherUpdateController } from "../lib/useLauncherUpdate";
 import { InnerHeader } from "./InnerHeader";
 import { JavaRuntimePanel } from "./JavaRuntimePanel";
+import { LauncherUpdatePanel } from "./LauncherUpdatePanel";
 import { LogoMark } from "./Logo";
 import { MicrosoftAccountSection } from "./MicrosoftAccountSection";
 
@@ -25,6 +27,8 @@ interface SettingsViewProps {
   instances: ManagedInstance[];
   onAccountStateChange: (state: AccountState) => void;
   onNotify: (message: string, detail?: string) => void;
+  launcherUpdate: LauncherUpdateController;
+  gameBlockingInstall: boolean;
 }
 
 interface SystemInfo {
@@ -73,6 +77,8 @@ export function SettingsView({
   instances,
   onAccountStateChange,
   onNotify,
+  launcherUpdate,
+  gameBlockingInstall,
 }: SettingsViewProps) {
   const [systemInfo, setSystemInfo] = useState<SystemInfo>({
     appVersion: "",
@@ -242,6 +248,11 @@ export function SettingsView({
                 </span>
               </div>
             </div>
+
+            <LauncherUpdatePanel
+              update={launcherUpdate}
+              gameBlockingInstall={gameBlockingInstall}
+            />
 
             <dl className="mt-4 divide-y divide-border border-y border-border">
               <div className="flex items-center justify-between gap-4 py-3">

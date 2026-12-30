@@ -401,7 +401,11 @@ export function VanillaDownloadsView({
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索版本号，例如 1.20.6"
+                placeholder={
+                  manifest
+                    ? `搜索版本号，例如 ${manifest.latestRelease}`
+                    : "搜索版本号"
+                }
                 className="input"
                 style={{ paddingLeft: "34px", paddingRight: "34px" }}
               />

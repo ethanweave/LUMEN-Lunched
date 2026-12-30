@@ -6,6 +6,7 @@ param(
     [switch]$AllowUnsigned,
     [switch]$IncludeInstaller,
     [string]$SigningCertificateThumbprint = [Environment]::GetEnvironmentVariable("LUMEN_SIGNING_CERT_THUMBPRINT"),
+    [string]$UpdateNotes = [Environment]::GetEnvironmentVariable("LUMEN_UPDATE_NOTES"),
     [switch]$DryRun
 )
 
@@ -109,6 +110,40 @@ function Sign-ReleaseArtifact {
     }
 }
 
+function Sign-UpdaterArtifact {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Version
+    )
+
+    $privateKey = [Environment]::GetEnvironmentVariable("TAURI_SIGNING_PRIVATE_KEY")
+    if ([string]::IsNullOrWhiteSpace($privateKey)) {
+        throw "TAURI_SIGNING_PRIVATE_KEY is required to sign updater artifacts."
+    }
+
+    $privateKeyPath = $null
+    if (-not $privateKey.Contains("`n") -and -not $privateKey.Contains("`r")) {
+        try {
+            if (Test-Path -LiteralPath $privateKey -PathType Leaf -ErrorAction Stop) {
+                $privateKeyPath = (Resolve-Path -LiteralPath $privateKey).Path
+            }
+        }
+        catch {
+            $privateKeyPath = $null
+        }
+    }
+
+    if ($null -ne $privateKeyPath) {
+        & pnpm exec tauri signer sign --private-key-path $privateKeyPath --app-version $Version $Path
+    }
+    else {
+        & pnpm exec tauri signer sign --app-version $Version $Path
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Tauri updater signing failed with exit code $LASTEXITCODE for $Path."
+    }
+}
+
 $tauriConfig = Get-Content -LiteralPath (Join-Path $root "src-tauri/tauri.conf.json") -Raw | ConvertFrom-Json
 if ([string]$tauriConfig.version -ne $version) {
     throw "Version mismatch: package.json=$version, tauri.conf.json=$($tauriConfig.version)."
@@ -123,6 +158,12 @@ $clientId = [Environment]::GetEnvironmentVariable("LUMEN_MICROSOFT_CLIENT_ID")
 if ([string]::IsNullOrWhiteSpace($clientId) -or $clientId -notmatch "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$") {
     throw "LUMEN_MICROSOFT_CLIENT_ID must be set to LUMEN's public Microsoft application ID before building a release."
 }
+if ($IncludeInstaller) {
+    $updaterPrivateKey = [Environment]::GetEnvironmentVariable("TAURI_SIGNING_PRIVATE_KEY")
+    if ([string]::IsNullOrWhiteSpace($updaterPrivateKey)) {
+        throw "TAURI_SIGNING_PRIVATE_KEY must be set before building an installer-enabled update release."
+    }
+}
 
 $workRoot = Join-Path $root "work"
 $outputsRoot = Join-Path $root "outputs"
@@ -132,6 +173,10 @@ $archivePath = Join-Path $outputsRoot "$releaseName.zip"
 $checksumPath = Join-Path $outputsRoot "SHA256SUMS-$version.txt"
 $installerName = "LUMEN-Launcher-$version-Windows-x64-Setup.exe"
 $installerPath = Join-Path $outputsRoot $installerName
+$installerSignatureName = "$installerName.sig"
+$installerSignaturePath = Join-Path $outputsRoot $installerSignatureName
+$updateManifestName = "latest-$version.json"
+$updateManifestPath = Join-Path $outputsRoot $updateManifestName
 $stagingRoot = $null
 $releasePublished = $false
 $publishedPaths = [System.Collections.Generic.List[string]]::new()
@@ -153,6 +198,8 @@ try {
     $releaseOutputs = @($portableDirectory, $archivePath, $checksumPath)
     if ($IncludeInstaller) {
         $releaseOutputs += $installerPath
+        $releaseOutputs += $installerSignaturePath
+        $releaseOutputs += $updateManifestPath
     }
     $conflicts = @(
         $releaseOutputs |
@@ -169,6 +216,7 @@ try {
         Write-Host "Planned output: $portableDirectory"
         if ($IncludeInstaller) {
             Write-Host "Planned installer: $installerPath"
+            Write-Host "Planned update manifest: $updateManifestPath"
         }
         return
     }
@@ -236,6 +284,7 @@ try {
     }
 
     $builtInstaller = $null
+    $builtInstallerSignature = $null
     if ($IncludeInstaller) {
         & pnpm exec tauri bundle --bundles nsis --ci --no-binary-patching
         if ($LASTEXITCODE -ne 0) {
@@ -248,6 +297,18 @@ try {
         if ($null -ne $resolvedSigningCertificate) {
             Sign-ReleaseArtifact -Path $builtInstaller -Certificate $resolvedSigningCertificate -SignTool $signingTool -TimestampUrl $timestampUrl
         }
+        $builtInstallerSignature = "$builtInstaller.sig"
+        if (Test-Path -LiteralPath $builtInstallerSignature -PathType Leaf) {
+            Remove-Item -LiteralPath $builtInstallerSignature -Force
+        }
+        Sign-UpdaterArtifact -Path $builtInstaller -Version $version
+        if (-not (Test-Path -LiteralPath $builtInstallerSignature -PathType Leaf)) {
+            throw "Updater signature not found after signing: $builtInstallerSignature"
+        }
+        $updaterSignature = (Get-Content -LiteralPath $builtInstallerSignature -Raw).Trim()
+        if ([string]::IsNullOrWhiteSpace($updaterSignature)) {
+            throw "Updater signature is empty: $builtInstallerSignature"
+        }
     }
 
     [void][System.IO.Directory]::CreateDirectory($workRoot)
@@ -257,6 +318,8 @@ try {
     $stagedArchivePath = Join-Path $stagingRoot "$releaseName.zip"
     $stagedChecksumPath = Join-Path $stagingRoot "SHA256SUMS-$version.txt"
     $stagedInstallerPath = Join-Path $stagingRoot $installerName
+    $stagedInstallerSignaturePath = Join-Path $stagingRoot $installerSignatureName
+    $stagedUpdateManifestPath = Join-Path $stagingRoot $updateManifestName
 
     [void][System.IO.Directory]::CreateDirectory($stagedPortableDirectory)
     [void][System.IO.Directory]::CreateDirectory((Join-Path $stagedPortableDirectory "licenses"))
@@ -268,11 +331,52 @@ try {
     Copy-Item -LiteralPath (Join-Path $root "licenses/Microsoft-WebView2-LICENSE.txt") -Destination (Join-Path $stagedPortableDirectory "licenses/Microsoft-WebView2-LICENSE.txt")
     if ($IncludeInstaller) {
         Copy-Item -LiteralPath $builtInstaller -Destination $stagedInstallerPath
+        Copy-Item -LiteralPath $builtInstallerSignature -Destination $stagedInstallerSignaturePath
     }
 
     & (Join-Path $PSScriptRoot "generate-third-party-licenses.ps1") -ProjectRoot $root -OutputPath (Join-Path $stagedPortableDirectory "licenses/THIRD-PARTY-LICENSES.txt")
     if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) {
         throw "Third-party license generation failed."
+    }
+
+    $updateManifestHash = $null
+    if ($IncludeInstaller) {
+        $repositoryUrl = [string]$packageJson.repository.url
+        if ($repositoryUrl -notmatch "^https://github\.com/[^/]+/[^/]+(?:\.git)?$") {
+            throw "package.json repository.url must point to a GitHub repository before generating latest.json."
+        }
+        $repositoryUrl = $repositoryUrl -replace "\.git$", ""
+        $notes = $UpdateNotes
+        if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "LUMEN Launcher $version 已发布，请查看 GitHub Release 了解完整变更。"
+        }
+        $installerUrl = "$repositoryUrl/releases/download/v$version/$installerName"
+        $updateManifest = [ordered]@{
+            version = $version
+            notes = $notes
+            pub_date = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+            platforms = [ordered]@{
+                "windows-x86_64" = [ordered]@{
+                    signature = $updaterSignature
+                    url = $installerUrl
+                }
+            }
+        }
+        $updateManifestText = ($updateManifest | ConvertTo-Json -Depth 5) + "`n"
+        $validatedUpdateManifest = $updateManifestText | ConvertFrom-Json
+        $windowsRelease = $validatedUpdateManifest.platforms."windows-x86_64"
+        if (
+            [string]$validatedUpdateManifest.version -ne $version -or
+            [string]$windowsRelease.signature -ne $updaterSignature -or
+            [string]$windowsRelease.url -ne $installerUrl
+        ) {
+            throw "Generated latest.json failed its release metadata validation."
+        }
+        [System.IO.File]::WriteAllText(
+            $stagedUpdateManifestPath,
+            $updateManifestText,
+            [System.Text.UTF8Encoding]::new($false)
+        )
     }
 
     Compress-Archive -Path (Join-Path $stagedPortableDirectory "*") -DestinationPath $stagedArchivePath -CompressionLevel Optimal
@@ -282,6 +386,10 @@ try {
     if ($IncludeInstaller) {
         $installerHash = (Get-FileHash -LiteralPath $stagedInstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $checksumLines.Add("$installerHash  $installerName")
+    }
+    if ($IncludeInstaller) {
+        $updateManifestHash = (Get-FileHash -LiteralPath $stagedUpdateManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $checksumLines.Add("$updateManifestHash  latest.json")
     }
     [System.IO.File]::WriteAllText(
         $stagedChecksumPath,
@@ -293,6 +401,8 @@ try {
     $finalPaths = @($portableDirectory, $archivePath, $checksumPath)
     if ($IncludeInstaller) {
         $finalPaths += $installerPath
+        $finalPaths += $installerSignaturePath
+        $finalPaths += $updateManifestPath
     }
     foreach ($path in $finalPaths) {
         if (Test-Path -LiteralPath $path) {
@@ -310,6 +420,10 @@ try {
     if ($IncludeInstaller) {
         Move-Item -LiteralPath $stagedInstallerPath -Destination $installerPath
         $publishedPaths.Add($installerPath)
+        Move-Item -LiteralPath $stagedInstallerSignaturePath -Destination $installerSignaturePath
+        $publishedPaths.Add($installerSignaturePath)
+        Move-Item -LiteralPath $stagedUpdateManifestPath -Destination $updateManifestPath
+        $publishedPaths.Add($updateManifestPath)
     }
     $releasePublished = $true
 
@@ -319,11 +433,14 @@ try {
     Write-Host "  $checksumPath"
     if ($IncludeInstaller) {
         Write-Host "  $installerPath"
+        Write-Host "  $installerSignaturePath"
+        Write-Host "  $updateManifestPath"
     }
     Write-Host "  EXE SHA-256: $((Get-FileHash -LiteralPath $releaseExecutable -Algorithm SHA256).Hash.ToLowerInvariant())"
     Write-Host "  ZIP SHA-256: $archiveHash"
     if ($IncludeInstaller) {
         Write-Host "  Installer SHA-256: $installerHash"
+        Write-Host "  Update manifest SHA-256: $updateManifestHash"
     }
     Write-Host "  Authenticode: $($signature.Status)"
     if ($IncludeInstaller) {

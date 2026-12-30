@@ -63,6 +63,8 @@ jobs:
       - name: Validate release packaging
         env:
           LUMEN_MICROSOFT_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+          TAURI_SIGNING_PRIVATE_KEY: dry-run-signing-key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: dry-run-signing-password
         run: ./scripts/build-release.ps1 -DryRun -IncludeInstaller
 
       - name: Git whitespace check

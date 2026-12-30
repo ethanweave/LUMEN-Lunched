@@ -9,7 +9,9 @@ LUMEN Launcher includes or builds upon the following software.
 | React / React DOM | MIT | Meta Platforms, Inc. and affiliates |
 | Tauri 2 / `@tauri-apps/api` | MIT or Apache-2.0 | Tauri Programme within The Commons Conservancy |
 | `tauri-plugin-dialog` | MIT or Apache-2.0 | Tauri Programme within The Commons Conservancy |
+| `tauri-plugin-process` | MIT or Apache-2.0 | Tauri Programme within The Commons Conservancy |
 | `tauri-plugin-single-instance` | MIT or Apache-2.0 | Tauri Programme within The Commons Conservancy |
+| `tauri-plugin-updater` | MIT or Apache-2.0 | Tauri Programme within The Commons Conservancy |
 | Wry | Apache-2.0 OR MIT | Tauri contributors |
 | Tao | Apache-2.0 | Tauri contributors |
 | Tailwind CSS | MIT | Tailwind Labs, Inc. |
