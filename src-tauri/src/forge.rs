@@ -553,17 +553,22 @@ mod tests {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
             return false;
         }
+        let state = unsafe { WaitForSingleObject(handle, 0) };
         unsafe {
             CloseHandle(handle);
         }
-        true
+        state == WAIT_TIMEOUT
     }
 
     fn test_root(label: &str) -> PathBuf {
