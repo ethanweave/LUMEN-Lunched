@@ -58,6 +58,7 @@ v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补�
 
 - Vanilla 下载使用 Mojang 官方 Version Manifest，校验 SHA-1 与声明大小，支持继承解析、系统规则、共享缓存、并发重试与取消。
 - Modrinth 搜索与版本始终绑定当前实例的 Minecraft 版本和加载器；安装前解析必需依赖、版本冲突与兼容性声明。
+- ZIP 解析与归档写入统一使用已修复的 `zip 9.10.1`；所有不可信归档在读取前验证本地文件头与中央目录的一致性，条目名称读取失败会作为普通解析错误返回并停止解压，不继续写入目标路径。
 - Mod 文件先写入实例暂存目录，SHA-1、SHA-512 与大小校验通过后原子提交；不会覆盖整合包托管或未由 LUMEN 跟踪的 JAR。
 - 整合包 `.mrpack` 解析会校验格式、下载来源、哈希、大小、路径安全、大小写冲突、符号链接与解压边界。
 - 整合包更新先检查同一 Minecraft 版本和加载器下的兼容版本，并备份受管文件、存档、状态与 `instance.json`；修改过的用户文件不会被静默覆盖。
@@ -201,7 +202,7 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<UPDATER_PRIVATE_KEY_PASSWORD>"
 - 历史 0.10.0/Phase 2 交付物继续使用 `LUMEN-Launcher-0.10.0-Phase2-Windows-x64*` 与 `SHA256SUMS-0.10.0-Phase2.txt`，其 `9,532,791` 字节 ZIP、`0.10.0` 版本与 `NotSigned` 状态保持不变。
 - `outputs/` 中既有的 0.9.0、0.10.0、0.10.0-final 与 0.10.0-Phase2 发行物属于不可变历史交付，不应覆盖或原地改写。
 - `scripts\build-release.ps1` 会校验 `package.json`、`src-tauri\Cargo.toml` 与 `src-tauri\tauri.conf.json` 版本一致，要求构建环境提供 `LUMEN_MICROSOFT_CLIENT_ID`，`-IncludeInstaller` 还要求 `TAURI_SIGNING_PRIVATE_KEY`；发布流程明确不应用 Authenticode 签名，先写入 `work/` 暂存目录，全部构建、许可、更新签名与打包成功后才移入 `outputs/`，并拒绝覆盖已有产物。Setup EXE 的 updater 签名总是由同一私钥重新生成，清单签名与安装器字节及版本绑定；失败时只清理本次创建的暂存或未发布产物。
-- `scripts\generate-third-party-licenses.ps1` 按 Windows x64 锁定依赖生成完整许可正文；当前基线覆盖 303 个 Rust 外部包、9 个前端生产依赖与 205 份规范化去重正文。缺失许可文件的 5 份上游回退正文已固定在 `licenses/upstream/`，生成过程校验规范化正文 SHA-256 且不访问网络。
+- `scripts\generate-third-party-licenses.ps1` 按 Windows x64 锁定依赖生成完整许可正文；当前基线覆盖 307 个 Rust 外部包、9 个前端生产依赖与 207 份规范化去重正文。缺失许可文件的 5 份上游回退正文已固定在 `licenses/upstream/`，生成过程校验规范化正文 SHA-256 且不访问网络。
 - 发布脚本生成并核验本机发行资产，但不会自行创建 Git 提交、标签或 GitHub Release；正式发布前仍需确认目标版本与同名资产未被发布或覆盖。
 
 ## 当前边界

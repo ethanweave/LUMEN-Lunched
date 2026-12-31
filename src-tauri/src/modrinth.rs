@@ -2552,6 +2552,9 @@ fn inspect_mod_jar_with_loader(path: &Path, loader: &str) -> Result<ModJarMetada
         .map_err(|error| format!("打开 Mod JAR {} 失败：{error}", path.display()))?;
     let mut archive =
         ZipArchive::new(file).map_err(|_| format!("Mod 文件不是有效的 JAR：{}", path.display()))?;
+    archive
+        .validate_header_consistency()
+        .map_err(|error| format!("Mod 文件头信息不一致：{}：{error}", path.display()))?;
     inspect_mod_jar_archive(&mut archive, &path.display().to_string(), 0, loader)
 }
 
@@ -2588,6 +2591,9 @@ fn inspect_mod_jar_archive<R: Read + std::io::Seek>(
         let nested_label = format!("{label}!{nested_path}");
         let mut nested_archive = ZipArchive::new(Cursor::new(bytes))
             .map_err(|_| format!("内嵌 JAR 无效：{nested_label}"))?;
+        nested_archive
+            .validate_header_consistency()
+            .map_err(|error| format!("内嵌 JAR 头信息不一致：{nested_label}：{error}"))?;
         let nested =
             inspect_mod_jar_archive(&mut nested_archive, &nested_label, depth + 1, loader)?;
         if nested.format == ModMetadataFormat::Quilt || nested.contains_quilt_only {
