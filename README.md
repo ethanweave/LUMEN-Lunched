@@ -207,7 +207,7 @@ $env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
 
 ## 发行与签名
 
-- v1.3.1 维护发行物沿用 `LUMEN-Launcher-1.3.1-Windows-x64-Setup.exe`、便携 ZIP、未压缩便携目录、`SHA256SUMS-1.3.1.txt`、`latest-1.3.1.json` 与 Setup EXE updater `.sig`，并由 GitHub Release 上传同字节的 `latest.json` 供现有用户更新。
+- v1.3.1 维护发行物沿用 `LUMEN-Launcher-1.3.1-Windows-x64-Setup.exe`（`6,594,074` 字节，SHA-256 `1c54c204f62a5f4921e5e943503dd88c1eaa8d6dd35b0fa11f6a0d7e0fa22d58`）、便携 ZIP（`10,443,497` 字节，SHA-256 `83098bec45e145f77d9b6b5efea03132878de93558704a55903c7138208d8d6e`）、未压缩便携目录、`SHA256SUMS-1.3.1.txt`、`latest-1.3.1.json` 与 Setup EXE updater `.sig`，并由 GitHub Release 上传同字节的 `latest.json` 供现有用户更新。便携目录中的主 EXE 为 `34,130,432` 字节，SHA-256 `7ae714235aa35fe98b1a0a36589a869b07cc37657c8e3f3db438825e84bf94ca`。
 - v1.3.0 发行物为可直接下载运行的 `LUMEN-Launcher-1.3.0-Windows-x64-Setup.exe`、便携包 `LUMEN-Launcher-1.3.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.3.0.txt`、`latest-1.3.0.json` 与 Setup EXE 的 updater `.sig`。GitHub Release 同时保留版本化清单并上传同字节的 `latest.json`；程序固定从 `releases/latest/download/latest.json` 检查更新。
 - v1.2.0 历史发行物保留为 `LUMEN-Launcher-1.2.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.2.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup EXE 的 updater `.sig`，不覆盖、不修改。
 - v1.1.0 Setup EXE 是 NSIS 单文件安装器，无需单独下载 WebView2Loader.dll；便携 ZIP 解压后需保持 `lumen-launcher.exe` 与 `WebView2Loader.dll` 同目录。

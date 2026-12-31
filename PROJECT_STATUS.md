@@ -149,6 +149,17 @@
 - 新增 `.github/workflows/signed-release.yml` 手动受保护签名工作流：只接受已存在且与项目版本一致的版本标签，在 `authenticode-signing` Environment 中临时导入 PKCS#12 证书，运行默认门禁的完整发布构建，校验 EXE/Setup EXE 的可信 Authenticode、签名者指纹与 RFC 3161 时间戳，整理含同字节 `latest.json` 的 6 个发布资产为 Actions artifact，并在 `always()` 中清理临时 PFX 与运行器证书。`scripts/build-release.ps1` 在签名后、复制到发布暂存目录后以及写入最终便携目录后均执行相同校验，最终验证失败时会回滚本次输出；`-DryRun` 指定证书指纹时也会验证证书与 `signtool.exe` 前置条件。工作流不会自动创建或覆盖公开 Release。
 - 当前仓库与 GitHub 仍未配置 Environment、证书 Secret 或受信任 Code Signing 证书，因此上述工作流只完成了工程准备，未生成签名构建；已发布的 v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
 
+### v1.3.1 发布工程维护与可更新发行
+
+- `v1.3.0..v1.3.1` 没有修改 `src/` 或 `src-tauri/src/` 下的产品行为；界面、账号、下载、自动内存与游戏启动源码保持一致，差异限于版本字段、发布与签名工作流、发布脚本及项目文档。
+- `scripts/build-release.ps1` 在签名后、写入发布暂存目录后与写入最终便携目录后均校验 Authenticode `Valid`、证书指纹和时间戳；最终校验失败会回滚本次输出。`.github/workflows/signed-release.yml` 使用默认关闭的手动入口与受保护 `authenticode-signing` Environment，导入证书后立即登记待清理指纹，并在 `always()` 中清理临时 PFX 与证书。
+- 提交 `f5f59ad` 的 GitHub Actions Windows CI（run `52811178700`）通过；当前工作区随后完成 `v1.3.1` 发布构建，失败回滚与缺失证书 fail-closed 预演均符合预期。
+- `v1.3.1` 本地发布门禁完整通过：前端 `6` 个文件、`22` 个用例，TypeScript、Vite、`cargo fmt --check`、Clippy `-D warnings`、Rust 全量目标测试 `178 passed / 0 failed / 11 ignored`、Tauri Release、NSIS 封装、3 方许可生成（`303` 个 Rust 包、`9` 个 npm 包、`205` 份去重正文）与 ZIP 打包全部成功。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
+- 使用仓库外更新私钥和既有公开 Microsoft 应用标识生成 `v1.3.1` 便携 ZIP、NSIS Setup EXE、绑定 `1.3.1` 的 updater `.sig`、`latest-1.3.1.json` 与联合校验文件；因为本机仍无受信任证书，本次显式使用 `-AllowUnsigned`，主 EXE 与 Setup EXE 的 Authenticode 均为 `NotSigned`。
+- `v1.3.1` 主 EXE 大小 `34,130,432` 字节，SHA-256 `7ae714235aa35fe98b1a0a36589a869b07cc37657c8e3f3db438825e84bf94ca`；便携 ZIP 大小 `10,443,497` 字节，SHA-256 `83098bec45e145f77d9b6b5efea03132878de93558704a55903c7138208d8d6e`；Setup EXE 大小 `6,594,074` 字节，SHA-256 `1c54c204f62a5f4921e5e943503dd88c1eaa8d6dd35b0fa11f6a0d7e0fa22d58`；`latest-1.3.1.json` 大小 `944` 字节，SHA-256 `b9a455e68589869d4b63da757af981074c4e948b184dc61d56207c0aea68998d`。
+- `v1.3.1` 主 EXE 与 Setup EXE 的文件版本、产品版本均为 `1.3.1`；便携 ZIP 解压后的 `7` 个文件与便携目录逐文件 SHA-256 一致；`SHA256SUMS-1.3.1.txt` 三个校验项均与本地字节一致；Setup updater 签名用内嵌公钥验证通过，可信注释为 `version:1.3.1`，更新清单签名与 `.sig` 一致且 URL 指向 `v1.3.1`。
+- 使用隔离应用标识 `com.lumen.launcher.codex-smoke` 构建的当前源码 Release EXE 成功打开标题为 `LUMEN Launcher` 的真实 Tauri 窗口，检查后终止该测试进程；原始 `%APPDATA%\com.lumen.launcher` 的 `5` 个文件与 `%LOCALAPPDATA%\com.lumen.launcher` 的 `319` 个文件数量未变，隔离 Smoke 数据目录生成 `1` 个文件。该检查不等于正式 `v1.3.1` 安装器或真实跨版本更新验收。
+
 ## 发行与签名状态
 
 - 当前没有可用的受信任代码签名证书，GitHub Environment 与证书 Secret 均未建立；发布脚本与手动签名工作流均已设置默认签名门禁，不会在未提供证书且未显式 `-AllowUnsigned` 时完成正式构建。
@@ -156,6 +167,8 @@
 - v1.1.0 便携目录：`outputs/LUMEN-Launcher-1.1.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.1.0-Windows-x64.zip`（`9,766,221` 字节，SHA-256 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`）；Setup EXE：`outputs/LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`（`6,280,179` 字节，SHA-256 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`）；校验清单：`outputs/SHA256SUMS-1.1.0.txt`。
 - v1.1.0 主 EXE：`31,956,480` 字节，SHA-256 `341a4ec85a0babd2aa1346b3a4900f2117e2999166a2b944a24238246fafe0f7`；ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致。Setup EXE 的 Authenticode 为 `NotSigned`，可单文件安装；便携 ZIP 的 EXE 与 DLL 必须保存在同一目录。
 - v1.2.0 发行物写入独立的 `LUMEN-Launcher-1.2.0-Windows-x64/`、Setup EXE、便携 ZIP、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup updater `.sig`；GitHub Release 同时上传版本化清单与同字节的 `latest.json` 资产供更新器解析，不覆盖 v1.0.0 或 v1.1.0 资产。
+- v1.3.1 发行物写入独立的 `LUMEN-Launcher-1.3.1-Windows-x64/`、`LUMEN-Launcher-1.3.1-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.3.1-Windows-x64.zip`、`SHA256SUMS-1.3.1.txt`、`latest-1.3.1.json` 与 Setup updater `.sig`；不覆盖任何历史资产。
+- v1.3.1 主 EXE、便携 ZIP、Setup EXE 与更新清单的 SHA-256 见上方 `v1.3.1` 验证记录；主 EXE 与 Setup EXE 的 Authenticode 均为 `NotSigned`，但 Tauri updater 签名已用内嵌公钥验证且绑定 `version:1.3.1`。
 - v1.3.0 发行物写入独立的 `LUMEN-Launcher-1.3.0-Windows-x64/`、`LUMEN-Launcher-1.3.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.3.0-Windows-x64.zip`、`SHA256SUMS-1.3.0.txt`、`latest-1.3.0.json` 与 Setup updater `.sig`；不覆盖任何历史资产。
 - v1.3.0 主 EXE 大小 `34,131,456` 字节，SHA-256 为 `1e0fb887f63b9571294d7e74c6bd71539ae6353d7eb78b6a4232ef508b9a576a`；便携 ZIP 大小 `10,442,533` 字节，SHA-256 为 `3a152a115771d5a01328eb14fb02ec04feb78b66ddb973d309537f81138c5a0a`；Setup EXE 大小 `6,598,566` 字节，SHA-256 为 `8fe53d2c2b7535b294d4deb71183989c62a932f58048de041df605a437c8c83a`；`latest-1.3.0.json` SHA-256 为 `f925d03a388ad0fcb7b231af7f089ba95d855bf089fd216bc4a47c5ef30b11e4`。
 - v1.3.0 主 EXE 与 Setup EXE 的文件版本和产品版本均为 `1.3.0`，Authenticode 均为 `NotSigned`；便携 ZIP 的 `7` 个文件与便携目录逐文件 SHA-256 及文件集一致；Setup updater 签名已用内嵌公钥验证，可信注释绑定 `version:1.3.0`，更新清单 URL 与 `.sig` 一致。
