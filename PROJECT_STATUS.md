@@ -161,6 +161,8 @@
 - 使用隔离应用标识 `com.lumen.launcher.codex-smoke` 构建的当前源码 Release EXE 成功打开标题为 `LUMEN Launcher` 的真实 Tauri 窗口，检查后终止该测试进程；原始 `%APPDATA%\com.lumen.launcher` 的 `5` 个文件与 `%LOCALAPPDATA%\com.lumen.launcher` 的 `319` 个文件数量未变，隔离 Smoke 数据目录生成 `1` 个文件。该检查不等于正式 `v1.3.1` 安装器或真实跨版本更新验收。
 - `v1.3.1` 标签指向提交 `bc7900e`，该提交的 Windows CI（run `52915306208`）已完整通过；GitHub Release `https://github.com/ethanweave/LUMEN-Lunched/releases/tag/v1.3.1` 已正式发布为非草稿、非预发布的最新发行版，包含 ZIP、Setup EXE、updater `.sig`、校验清单、版本化清单与同字节 `latest.json` 共 6 个资产。
 - 公网 `releases/latest/download/latest.json` 已返回版本 `1.3.1` 且 SHA-256 与本地 `latest-1.3.1.json` 一致；GitHub 为 ZIP、Setup EXE、更新签名和清单记录的 SHA-256 摘要与本地校验一致，四个公网资产 HEAD 均返回 `200`，公网更新签名和校验清单文件与本地字节一致。`v1.3.0` 及更早发行物保持未修改。
+- 使用隔离产品标识 `com.lumen.launcher.update.acceptance.20261231` 与仅监听 `127.0.0.1:18131` 的签名更新源完成 `1.3.0 → 1.3.1` 真实 Tauri/NSIS 更新验收：界面先显示“版本 1.3.0”和“发现新版本 v1.3.1，可下载并安装”；下载时本地服务记录 `latest.json` 与 `v1.3.1-setup.exe` 请求，更新包通过内嵌正式公钥验证且签名绑定 `version:1.3.1`；NSIS 自动安装并重启后，测试目录 EXE 与卸载登记均为 `1.3.1`，新进程来自测试目录，界面显示“版本 1.3.1”和“当前已是最新版本”。证据保存在忽略目录 `work/update-acceptance-20261231/acceptance.json`。
+- 上述更新验收前后，正式 `%APPDATA%\com.lumen.launcher` 与 `%LOCALAPPDATA%\com.lumen.launcher` 的 `323` 个文件按路径、大小、修改时间与 SHA-256 逐项一致；正式安装 EXE 的 `1.3.1` 版本与 SHA-256 未变。测试安装、卸载登记、快捷方式和本地服务均已清理，测试 AppData 原样保留在忽略目录 `work/update-acceptance-20261231/isolated-appdata/`。该验收验证了隔离环境下的真实签名更新、安装和重启链路，不等同于通过公网 GitHub Release 入口执行的生产用户升级，也不改变测试包与已发布 v1.3.1 包仍为 Authenticode `NotSigned` 的事实。
 
 ## 发行与签名状态
 
