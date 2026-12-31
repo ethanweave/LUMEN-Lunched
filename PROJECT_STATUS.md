@@ -154,11 +154,13 @@
 - `v1.3.0..v1.3.1` 没有修改 `src/` 或 `src-tauri/src/` 下的产品行为；界面、账号、下载、自动内存与游戏启动源码保持一致，差异限于版本字段、发布与签名工作流、发布脚本及项目文档。
 - `scripts/build-release.ps1` 在签名后、写入发布暂存目录后与写入最终便携目录后均校验 Authenticode `Valid`、证书指纹和时间戳；最终校验失败会回滚本次输出。`.github/workflows/signed-release.yml` 使用默认关闭的手动入口与受保护 `authenticode-signing` Environment，导入证书后立即登记待清理指纹，并在 `always()` 中清理临时 PFX 与证书。
 - 提交 `f5f59ad` 的 GitHub Actions Windows CI（run `52811178700`）通过；当前工作区随后完成 `v1.3.1` 发布构建，失败回滚与缺失证书 fail-closed 预演均符合预期。
-- `v1.3.1` 本地发布门禁完整通过：前端 `6` 个文件、`22` 个用例，TypeScript、Vite、`cargo fmt --check`、Clippy `-D warnings`、Rust 全量目标测试 `178 passed / 0 failed / 11 ignored`、Tauri Release、NSIS 封装、3 方许可生成（`303` 个 Rust 包、`9` 个 npm 包、`205` 份去重正文）与 ZIP 打包全部成功。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
+- `v1.3.1` 本地发布门禁完整通过：前端 `6` 个文件、`22` 个用例，TypeScript、Vite、`cargo fmt --check`、Clippy `-D warnings`、Rust 全量目标测试 `178 passed / 0 failed / 11 ignored`、Tauri Release、NSIS 封装、第三方许可生成（`303` 个 Rust 包、`9` 个 npm 包、`205` 份去重正文）与 ZIP 打包全部成功。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
 - 使用仓库外更新私钥和既有公开 Microsoft 应用标识生成 `v1.3.1` 便携 ZIP、NSIS Setup EXE、绑定 `1.3.1` 的 updater `.sig`、`latest-1.3.1.json` 与联合校验文件；因为本机仍无受信任证书，本次显式使用 `-AllowUnsigned`，主 EXE 与 Setup EXE 的 Authenticode 均为 `NotSigned`。
 - `v1.3.1` 主 EXE 大小 `34,130,432` 字节，SHA-256 `7ae714235aa35fe98b1a0a36589a869b07cc37657c8e3f3db438825e84bf94ca`；便携 ZIP 大小 `10,443,497` 字节，SHA-256 `83098bec45e145f77d9b6b5efea03132878de93558704a55903c7138208d8d6e`；Setup EXE 大小 `6,594,074` 字节，SHA-256 `1c54c204f62a5f4921e5e943503dd88c1eaa8d6dd35b0fa11f6a0d7e0fa22d58`；`latest-1.3.1.json` 大小 `944` 字节，SHA-256 `b9a455e68589869d4b63da757af981074c4e948b184dc61d56207c0aea68998d`。
 - `v1.3.1` 主 EXE 与 Setup EXE 的文件版本、产品版本均为 `1.3.1`；便携 ZIP 解压后的 `7` 个文件与便携目录逐文件 SHA-256 一致；`SHA256SUMS-1.3.1.txt` 三个校验项均与本地字节一致；Setup updater 签名用内嵌公钥验证通过，可信注释为 `version:1.3.1`，更新清单签名与 `.sig` 一致且 URL 指向 `v1.3.1`。
 - 使用隔离应用标识 `com.lumen.launcher.codex-smoke` 构建的当前源码 Release EXE 成功打开标题为 `LUMEN Launcher` 的真实 Tauri 窗口，检查后终止该测试进程；原始 `%APPDATA%\com.lumen.launcher` 的 `5` 个文件与 `%LOCALAPPDATA%\com.lumen.launcher` 的 `319` 个文件数量未变，隔离 Smoke 数据目录生成 `1` 个文件。该检查不等于正式 `v1.3.1` 安装器或真实跨版本更新验收。
+- `v1.3.1` 标签指向提交 `bc7900e`，该提交的 Windows CI（run `52915306208`）已完整通过；GitHub Release `https://github.com/ethanweave/LUMEN-Lunched/releases/tag/v1.3.1` 已正式发布为非草稿、非预发布的最新发行版，包含 ZIP、Setup EXE、updater `.sig`、校验清单、版本化清单与同字节 `latest.json` 共 6 个资产。
+- 公网 `releases/latest/download/latest.json` 已返回版本 `1.3.1` 且 SHA-256 与本地 `latest-1.3.1.json` 一致；GitHub 为 ZIP、Setup EXE、更新签名和清单记录的 SHA-256 摘要与本地校验一致，四个公网资产 HEAD 均返回 `200`，公网更新签名和校验清单文件与本地字节一致。`v1.3.0` 及更早发行物保持未修改。
 
 ## 发行与签名状态
 
