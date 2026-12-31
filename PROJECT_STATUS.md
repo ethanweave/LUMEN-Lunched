@@ -159,6 +159,9 @@
 - 发布门禁通过：前端 `6` 个文件、`22` 个用例，签名工具 `6` 个用例，TypeScript、Vite Release、`cargo fmt --check`、Clippy `-D warnings`、Rust 全量目标测试 `179 passed / 0 failed / 11 ignored`、Tauri Release、NSIS 封装和第三方许可证语料（`307` 个 Rust 包、`9` 个 npm 包、`207` 份去重正文）。
 - 生成 `v1.3.2` 便携目录（主 EXE `34,829,824` 字节，SHA-256 `2f8eb8f59fbe5c06ac0929d29e15cd3176891a534bcd14f3acbab1daa9e51fa3`）、便携 ZIP（`10,733,794` 字节，SHA-256 `5bf4b3a6a67028b05576b903880b5cfff2fbddfa86e201246e2c12a427352520`）、NSIS Setup EXE（`6,768,672` 字节，SHA-256 `39046dc08fa43b74728e6bb02aa83e94891652fe0cc110f6597b680453c28c42`）、Setup updater `.sig`（`444` 字节）与 `latest-1.3.2.json`（`972` 字节，SHA-256 `087ddbd9a567dff9e9b6be6c7df2863198bc43bdd83f9b0637e70626ddaeffd6`）。
 - Setup updater 签名已用内嵌公钥验证，密钥 ID `e8ae7e50186d70a8`、签名版本 `1.3.2`；清单签名与 `.sig` 一致。便携 ZIP 解压后的 `7` 个文件与便携目录逐文件 SHA-256 一致；`SHA256SUMS-1.3.2.txt` 三项哈希一致。主 EXE 与 Setup EXE 文件版本、产品版本均为 `1.3.2`，Authenticode 均为 `NotSigned`；`v1.3.1` 及更早资产哈希未变。
+- `v1.3.2` 标签指向发布提交 `f08477b0db50936e92e39e5b2b6d04018a3706dc`，发布 PR #25 的 Windows CI（run `52960293467`）已通过。GitHub Release `https://github.com/ethanweave/LUMEN-Lunched/releases/tag/v1.3.2` 已正式发布为非草稿、非预发布的最新发行版，包含 6 个资产；GitHub API 的 SHA-256 digest 与本地文件逐项一致。
+- 公网 `releases/latest/download/latest.json` 已返回版本 `1.3.2`，SHA-256 与本地 `latest-1.3.2.json` 一致；6 个公网资产 HEAD 均返回 `200`。`v1.3.1` 与更早标签、Release 和发行物保持未修改。
+- 发布后的主分支 push CI（run `52961525282`）暴露 `forge::tests::installer_timeout_terminates_process_and_releases_global_lock` 的测试时序抖动：2 秒超时可能早于 Windows PowerShell 辅助进程写出 PID。已改为由当前测试可执行文件自身运行轻量 ignored helper，并把等待窗口调整为 8 秒/超时 5 秒；该测试连续运行 5 次通过，完整 Rust 测试为 `179 passed / 0 failed / 12 ignored`。修复只涉及测试辅助进程，不改变 `v1.3.2` 产品二进制或已发布标签。
 
 ### v1.3.1 发布工程维护与可更新发行
 
@@ -183,7 +186,7 @@
 - 新增 `docs/RELEASE_OPERATIONS.md`，明确更新私钥必须恢复到可完成签名的密钥内容和密码，不能把本机路径或绑定当前 Windows 用户与机器的 DPAPI 副本当作离线灾备；文档给出隔离环境重新签名、公钥复验、记录结果和密钥轮换流程。
 - 新增 `scripts/updater-key-backup.ps1`：通过安全口令提示创建 AES-256-GCM/PBKDF2 加密备份，支持仅解密到内存的 `Verify`、写入新隔离目录并重新封装本机 DPAPI 密码的 `Restore`，以及不接触真实密钥的 `SelfTest`。`Create` 与 `Restore` 都会从实际文件重新读取恢复结果并在临时目录完成 Tauri 签名和仓库公钥验证，失败时移除本次输出。
 - 密钥持有人于 2026-12-31 在实际可移除 USB 介质上创建了 `1,217` 字节的加密更新私钥备份；备份使用 AES-256-GCM、PBKDF2-HMAC-SHA256 `600,000` 次迭代，JSON 中没有明文私钥或密码字段。`Create` 写入后从该文件重新读取并解密，使用恢复出的材料生成绑定版本 `1.3.1` 的 Tauri 签名，并由仓库内嵌公钥验证通过，密钥 ID 为 `e8ae7e50186d70a8`。独立干净 Windows 用户或虚拟机中的 `Restore` 演练仍未执行。
-- 发布运维工具通过 `pnpm test`（前端 `6` 个文件、`22` 个用例及签名工具 `6` 个用例）、TypeScript、Vite Release、`cargo fmt --check`、Clippy `-D warnings` 与 Rust 全量目标测试 `179 passed / 0 failed / 11 ignored`；备份工具自测还覆盖清空 PATH 后的内置 Node.js/pnpm 解析，以及非 PowerShell 7 的启动拒绝。
+- 发布运维工具通过 `pnpm test`（前端 `6` 个文件、`22` 个用例及签名工具 `6` 个用例）、TypeScript、Vite Release、`cargo fmt --check`、Clippy `-D warnings` 与 Rust 全量目标测试 `179 passed / 0 failed / 12 ignored`；备份工具自测还覆盖清空 PATH 后的内置 Node.js/pnpm 解析，以及非 PowerShell 7 的启动拒绝。
 
 ## 发行与签名状态
 

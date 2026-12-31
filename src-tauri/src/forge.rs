@@ -522,22 +522,52 @@ mod tests {
     use std::ffi::c_void;
     use std::time::Instant;
 
-    fn sleeper_command(pid_file: &Path) -> tokio::process::Command {
-        let literal = pid_file.display().to_string().replace('\'', "''");
-        let script = format!(
-            "[System.IO.File]::WriteAllText('{literal}', [string]$PID); Start-Sleep -Seconds 30"
-        );
-        let mut command = tokio::process::Command::new("powershell.exe");
+    const SLEEPER_PID_FILE_ENV: &str = "LUMEN_FORGE_TEST_PID_FILE";
+    const HELPER_MODE_ENV: &str = "LUMEN_FORGE_TEST_HELPER_MODE";
+
+    fn helper_command(test_name: &str) -> tokio::process::Command {
+        let executable = std::env::current_exe().expect("resolve test executable");
+        let mut command = tokio::process::Command::new(executable);
         command
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args(["--ignored", "--exact", test_name, "--nocapture"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         command
     }
 
+    fn sleeper_command(pid_file: &Path) -> tokio::process::Command {
+        let mut command = helper_command("forge::tests::forge_installer_helper_process");
+        command
+            .env(HELPER_MODE_ENV, "sleep")
+            .env(SLEEPER_PID_FILE_ENV, pid_file);
+        command
+    }
+
+    fn non_zero_exit_command() -> tokio::process::Command {
+        let mut command = helper_command("forge::tests::forge_installer_helper_process");
+        command.env(HELPER_MODE_ENV, "exit7");
+        command
+    }
+
+    #[test]
+    #[ignore = "helper process for Forge installer tests"]
+    fn forge_installer_helper_process() {
+        match std::env::var(HELPER_MODE_ENV).as_deref() {
+            Ok("sleep") => {
+                let pid_file = std::env::var_os(SLEEPER_PID_FILE_ENV)
+                    .expect("Forge sleeper PID file is required");
+                fs::write(&pid_file, std::process::id().to_string())
+                    .expect("write Forge sleeper PID");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Ok("exit7") => std::process::exit(7),
+            other => panic!("unexpected Forge helper mode: {other:?}"),
+        }
+    }
+
     async fn wait_for_pid_file(path: &Path) -> u32 {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             if let Ok(content) = fs::read_to_string(path) {
                 if let Ok(pid) = content.trim().parse::<u32>() {
@@ -593,7 +623,7 @@ mod tests {
                 wait_for_forge_installer(
                     sleeper_command(&pid_file),
                     &cancel,
-                    Duration::from_secs(2),
+                    Duration::from_secs(5),
                 ),
                 wait_for_pid_file(&pid_file),
             )
@@ -634,12 +664,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn installer_non_zero_exit_is_an_ordinary_failure() {
         let cancel = AtomicBool::new(false);
-        let mut command = tokio::process::Command::new("powershell.exe");
-        command
-            .args(["-NoProfile", "-NonInteractive", "-Command", "exit 7"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let command = non_zero_exit_command();
         let error = wait_for_forge_installer(command, &cancel, Duration::from_secs(5))
             .await
             .expect_err("non-zero installer exit must fail");
