@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet("Create", "Verify", "Restore", "SelfTest")]
     [string]$Command,
-    [string]$ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [string]$ProjectRoot,
     [string]$KeyPath,
     [string]$PasswordDpapiPath,
     [string]$BackupPath,
@@ -13,6 +13,16 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw "PowerShell 7 or newer is required. Open PowerShell 7 and run this script again."
+}
+if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
+    if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        throw "ProjectRoot is required when the script directory cannot be determined."
+    }
+    $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+}
 
 $backupFormat = "lumen-updater-backup"
 $backupVersion = 1
@@ -83,6 +93,26 @@ function ConvertTo-FullPath {
         return [System.IO.Path]::GetFullPath($Path)
     }
     return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
+}
+
+function Resolve-ToolExecutable {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$BundledRelativePath
+    )
+
+    $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $command) {
+        return $command.Source
+    }
+
+    $dependenciesRoot = Split-Path (Split-Path $PSHOME -Parent) -Parent
+    $bundled = Join-Path $dependenciesRoot $BundledRelativePath
+    if (Test-Path -LiteralPath $bundled -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $bundled).Path
+    }
+    throw "$Name is required for the updater signing drill and was not found on PATH or beside the current PowerShell runtime."
 }
 
 function Clear-SecretBytes {
@@ -192,34 +222,12 @@ function ConvertFrom-DpapiPasswordPlaintext {
     if ($Plaintext.Length -eq 0) {
         throw "The DPAPI-protected updater password is empty."
     }
-
-    $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
-    $validUtf8 = $true
-    $utf8Text = $null
-    try {
-        $utf8Text = $utf8Strict.GetString($Plaintext)
-    }
-    catch {
-        $validUtf8 = $false
-    }
-    if ($validUtf8 -and -not $utf8Text.Contains([char]0)) {
-        return ,([byte[]]$Plaintext.Clone())
+    if ($Plaintext.Length -gt $maxPasswordBytes) {
+        throw "The DPAPI-protected updater password material is unexpectedly large."
     }
 
-    if ($Plaintext.Length % 2 -ne 0) {
-        throw "The DPAPI-protected updater password is neither UTF-8 nor UTF-16LE text."
-    }
-    $utf16Strict = [System.Text.UnicodeEncoding]::new($false, $false, $true)
-    try {
-        $utf16Text = $utf16Strict.GetString($Plaintext)
-    }
-    catch {
-        throw "The DPAPI-protected updater password is not valid UTF-16LE text."
-    }
-    if ($utf16Text.Contains([char]0)) {
-        throw "The DPAPI-protected updater password contains a NUL character."
-    }
-    return ,([System.Text.UTF8Encoding]::new($false).GetBytes($utf16Text))
+    $passwordText = [Convert]::ToBase64String($Plaintext)
+    return ,([System.Text.UTF8Encoding]::new($false).GetBytes($passwordText))
 }
 
 function Read-DpapiPasswordUtf8Bytes {
@@ -248,10 +256,11 @@ function Read-DpapiPasswordUtf8Bytes {
 function ConvertTo-DpapiPasswordBlob {
     param([Parameter(Mandatory = $true)][string]$PasswordText)
 
-    if ($PasswordText.Contains([char]0)) {
-        throw "The updater password contains a NUL character."
+    $plaintext = ConvertFrom-StrictBase64 $PasswordText "updater password"
+    if ($plaintext.Length -eq 0 -or $plaintext.Length -gt $maxPasswordBytes) {
+        Clear-SecretBytes $plaintext
+        throw "The updater password does not contain valid base64-encoded key material."
     }
-    $plaintext = [System.Text.Encoding]::Unicode.GetBytes($PasswordText)
     try {
         return ,([System.Security.Cryptography.ProtectedData]::Protect(
             $plaintext,
@@ -657,12 +666,8 @@ function Invoke-UpdaterSigningDrill {
         [Parameter(Mandatory = $true)][string]$Version
     )
 
-    if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
-        throw "pnpm is required for the updater signing drill."
-    }
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-        throw "Node.js is required for updater signature verification."
-    }
+    $pnpm = Resolve-ToolExecutable -Name "pnpm" -BundledRelativePath "bin/fallback/pnpm.cmd"
+    $node = Resolve-ToolExecutable -Name "node" -BundledRelativePath "node/bin/node.exe"
 
     $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
     $drillDirectory = Join-Path $tempRoot "lumen-updater-drill-$([guid]::NewGuid().ToString('N'))"
@@ -671,7 +676,8 @@ function Invoke-UpdaterSigningDrill {
     $signaturePath = "$payloadPath.sig"
     $environmentNames = @(
         "TAURI_SIGNING_PRIVATE_KEY",
-        "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+        "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+        "PATH"
     )
     $previousEnvironment = @{}
     foreach ($name in $environmentNames) {
@@ -687,16 +693,25 @@ function Invoke-UpdaterSigningDrill {
         )
         [Environment]::SetEnvironmentVariable("TAURI_SIGNING_PRIVATE_KEY", $PrivateKeyText, "Process")
         [Environment]::SetEnvironmentVariable("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", $PasswordText, "Process")
+        $pathPrefix = @(
+            (Split-Path $node -Parent),
+            (Split-Path $pnpm -Parent)
+        ) -join [System.IO.Path]::PathSeparator
+        $previousPath = $previousEnvironment["PATH"]
+        if (-not [string]::IsNullOrWhiteSpace($previousPath)) {
+            $pathPrefix = "$pathPrefix$([System.IO.Path]::PathSeparator)$previousPath"
+        }
+        [Environment]::SetEnvironmentVariable("PATH", $pathPrefix, "Process")
 
         Push-Location -LiteralPath $Root
         $pushed = $true
-        & pnpm exec tauri signer sign $payloadPath --app-version $Version *> $null
+        & $pnpm exec tauri signer sign $payloadPath --app-version $Version *> $null
         if ($LASTEXITCODE -ne 0) {
             throw "The restored updater key could not sign the drill payload (exit code $LASTEXITCODE)."
         }
 
         $verifier = Join-Path $Root "scripts/verify-updater-signature.mjs"
-        $verificationOutput = & node $verifier --file $payloadPath --signature $signaturePath --expected-version $Version 2>&1
+        $verificationOutput = & $node $verifier --file $payloadPath --signature $signaturePath --expected-version $Version 2>&1
         if ($LASTEXITCODE -ne 0) {
             throw "The restored updater signature did not verify against the embedded public key."
         }
@@ -950,9 +965,16 @@ function Invoke-SelfTest {
     $root = (Resolve-Path -LiteralPath $ProjectRoot).Path
     $publicKey = Get-EmbeddedUpdaterPublicKey $root
     $keyId = $publicKey.KeyId
+    $resolvedPnpm = Resolve-ToolExecutable -Name "pnpm" -BundledRelativePath "bin/fallback/pnpm.cmd"
+    $resolvedNode = Resolve-ToolExecutable -Name "node" -BundledRelativePath "node/bin/node.exe"
+    if (-not (Test-Path -LiteralPath $resolvedPnpm -PathType Leaf) -or -not (Test-Path -LiteralPath $resolvedNode -PathType Leaf)) {
+        throw "The updater backup tool could not resolve pnpm and Node.js."
+    }
     $syntheticKeyText = "untrusted comment: synthetic updater test key`n$([Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))"
     $syntheticKeyBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($syntheticKeyText)
-    $syntheticPasswordText = "合成测试-$([Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(12)))"
+    $syntheticPasswordText = [Convert]::ToBase64String(
+        [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+    )
     $syntheticPasswordBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($syntheticPasswordText)
     $passphraseBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(
         [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
@@ -1042,7 +1064,7 @@ function Invoke-SelfTest {
                 throw "The restored updater key files did not round trip."
             }
             if (-not [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals($roundTripPassword, $syntheticPasswordBytes)) {
-                throw "The UTF-16LE DPAPI password conversion self-test failed."
+                throw "The DPAPI password conversion self-test failed."
             }
         }
         finally {

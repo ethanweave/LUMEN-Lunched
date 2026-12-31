@@ -45,7 +45,7 @@ Tauri updater 签名只依赖仓库外保存的 minisign 私钥和私钥密码�
 
 ## 受保护备份工具
 
-`scripts/updater-key-backup.ps1` 不接收命令行明文口令，而是使用 PowerShell 安全提示读取至少 16 个字符的恢复口令。它将私钥内容和转换后的 UTF-8 密码写入 AES-256-GCM 加密负载，使用 PBKDF2-HMAC-SHA256 和 600,000 次迭代派生密钥；备份 JSON 只包含公开头字段、随机盐、随机 nonce、密文与认证标签。
+`scripts/updater-key-backup.ps1` 要求 PowerShell 7，不支持缺少所需 .NET 加密 API 的 Windows PowerShell 5.1。它不接收命令行明文口令，而是使用 PowerShell 安全提示读取至少 16 个字符的恢复口令。它将私钥内容和 Tauri 签名口令写入 AES-256-GCM 加密负载，使用 PBKDF2-HMAC-SHA256 和 600,000 次迭代派生密钥；备份 JSON 只包含公开头字段、随机盐、随机 nonce、密文与认证标签。当前 DPAPI 文件保存 32 字节随机密码材料，仓库既有发布流程把该材料的 Base64 表示作为 Tauri 签名口令；工具在内存中按此约定转换并校验往返结果。
 
 在准备加密备份的 Windows 开发环境，将目标路径指向独立离线介质。脚本要求当前密钥、DPAPI 密码、Node.js、pnpm 和仓库依赖可用：
 
@@ -57,7 +57,7 @@ Tauri updater 签名只依赖仓库外保存的 minisign 私钥和私钥密码�
 `Create` 会：
 
 - 拒绝覆盖已有文件。
-- 在内存中读取私钥并解密当前 Windows 用户的 DPAPI 密码；密码支持 UTF-8 或 UTF-16LE 输入。
+- 在内存中读取私钥并解密当前 Windows 用户的 DPAPI 密码材料，再转换成仓库既有发布流程使用的 Tauri 口令。
 - 安全提示输入并确认恢复口令。
 - 写入加密备份后立即重新读取并解密，然后在临时目录用恢复出的材料重新签名测试文件，并用仓库内嵌公钥验证签名。
 - 如果后置验证失败，删除本次生成但未通过验证的备份。
@@ -79,7 +79,7 @@ Tauri updater 签名只依赖仓库外保存的 minisign 私钥和私钥密码�
   -RestoreDirectory "$env:USERPROFILE\.tauri"
 ```
 
-`Restore` 拒绝覆盖已有文件，恢复 `lumen-launcher-updater.key`、原始 Tauri 封装格式的 `lumen-launcher-updater.key.pub`，并使用新机器当前 Windows 用户的 DPAPI 重新封装 `lumen-launcher-updater.password.dpapi`。随后它从磁盘重新读取恢复结果并完成签名验证；验证失败会删除本次创建的文件。`Verify` 与 `Restore` 可使用 `-ExpectedVersion` 显式绑定演练版本，省略时使用当前 `package.json` 版本。
+`Restore` 拒绝覆盖已有文件，恢复 `lumen-launcher-updater.key`、原始 Tauri 封装格式的 `lumen-launcher-updater.key.pub`，并在新机器当前 Windows 用户的 DPAPI 中重新封装解码后的原始密码材料，生成 `lumen-launcher-updater.password.dpapi`。随后它从磁盘重新读取恢复结果并完成签名验证；验证失败会删除本次创建的文件。`Verify` 与 `Restore` 可使用 `-ExpectedVersion` 显式绑定演练版本，省略时使用当前 `package.json` 版本。
 
 开发者可用合成数据运行工具自测，不需要也不读取真实密钥：
 

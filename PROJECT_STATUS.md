@@ -171,8 +171,9 @@
 - Dependabot alerts 与 Dependabot security updates 已启用；提交 `4f8f03d` 合并了 Cargo、pnpm/npm 和 GitHub Actions 的每周检查配置。GitHub 已识别该配置并自动生成首个更新 PR 批次，说明定时版本更新链路实际生效；每条更新仍须经过同一 `verify-windows` 门禁。
 - 新增 `scripts/verify-updater-signature.mjs`，直接读取 `src-tauri/tauri.conf.json` 的内嵌公钥，验证 Tauri minisign 产物的文件签名、可信注释全局签名、密钥 ID 和签名版本；`pnpm test` 增加 `6` 个 Node 自测，覆盖有效签名、内容篡改、错误密钥、版本不匹配、缺失签名版本和可信注释篡改。该工具对已发布 v1.3.1 Setup EXE 及其 `.sig` 的只读校验通过，密钥 ID 为 `e8ae7e50186d70a8`，签名版本为 `1.3.1`。
 - 新增 `docs/RELEASE_OPERATIONS.md`，明确更新私钥必须恢复到可完成签名的密钥内容和密码，不能把本机路径或绑定当前 Windows 用户与机器的 DPAPI 副本当作离线灾备；文档给出隔离环境重新签名、公钥复验、记录结果和密钥轮换流程。
-- 新增 `scripts/updater-key-backup.ps1`：通过安全口令提示创建 AES-256-GCM/PBKDF2 加密备份，支持仅解密到内存的 `Verify`、写入新隔离目录并重新封装本机 DPAPI 密码的 `Restore`，以及不接触真实密钥的 `SelfTest`。`Create` 与 `Restore` 都会从实际文件重新读取恢复结果并在临时目录完成 Tauri 签名和仓库公钥验证，失败时移除本次输出。当前只完成合成数据自测，真实离线介质备份仍待密钥持有人执行。
-- 发布运维工具通过 `pnpm test`（前端 `6` 个文件、`22` 个用例及签名工具 `6` 个用例）、TypeScript、Vite Release、`cargo fmt --check`、Clippy `-D warnings` 与 Rust 全量目标测试 `179 passed / 0 failed / 11 ignored`。真实离线私钥备份与从备份恢复的重新签名演练仍需密钥持有人在实际离线介质上完成，尚未标记为通过。
+- 新增 `scripts/updater-key-backup.ps1`：通过安全口令提示创建 AES-256-GCM/PBKDF2 加密备份，支持仅解密到内存的 `Verify`、写入新隔离目录并重新封装本机 DPAPI 密码的 `Restore`，以及不接触真实密钥的 `SelfTest`。`Create` 与 `Restore` 都会从实际文件重新读取恢复结果并在临时目录完成 Tauri 签名和仓库公钥验证，失败时移除本次输出。
+- 密钥持有人于 2026-12-31 在实际可移除 USB 介质上创建了 `1,217` 字节的加密更新私钥备份；备份使用 AES-256-GCM、PBKDF2-HMAC-SHA256 `600,000` 次迭代，JSON 中没有明文私钥或密码字段。`Create` 写入后从该文件重新读取并解密，使用恢复出的材料生成绑定版本 `1.3.1` 的 Tauri 签名，并由仓库内嵌公钥验证通过，密钥 ID 为 `e8ae7e50186d70a8`。独立干净 Windows 用户或虚拟机中的 `Restore` 演练仍未执行。
+- 发布运维工具通过 `pnpm test`（前端 `6` 个文件、`22` 个用例及签名工具 `6` 个用例）、TypeScript、Vite Release、`cargo fmt --check`、Clippy `-D warnings` 与 Rust 全量目标测试 `179 passed / 0 failed / 11 ignored`；备份工具自测还覆盖清空 PATH 后的内置 Node.js/pnpm 解析，以及非 PowerShell 7 的启动拒绝。
 
 ## 发行与签名状态
 
