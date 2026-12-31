@@ -212,34 +212,12 @@ function ConvertFrom-DpapiPasswordPlaintext {
     if ($Plaintext.Length -eq 0) {
         throw "The DPAPI-protected updater password is empty."
     }
-
-    $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
-    $validUtf8 = $true
-    $utf8Text = $null
-    try {
-        $utf8Text = $utf8Strict.GetString($Plaintext)
-    }
-    catch {
-        $validUtf8 = $false
-    }
-    if ($validUtf8 -and -not $utf8Text.Contains([char]0)) {
-        return ,([byte[]]$Plaintext.Clone())
+    if ($Plaintext.Length -gt $maxPasswordBytes) {
+        throw "The DPAPI-protected updater password material is unexpectedly large."
     }
 
-    if ($Plaintext.Length % 2 -ne 0) {
-        throw "The DPAPI-protected updater password is neither UTF-8 nor UTF-16LE text."
-    }
-    $utf16Strict = [System.Text.UnicodeEncoding]::new($false, $false, $true)
-    try {
-        $utf16Text = $utf16Strict.GetString($Plaintext)
-    }
-    catch {
-        throw "The DPAPI-protected updater password is not valid UTF-16LE text."
-    }
-    if ($utf16Text.Contains([char]0)) {
-        throw "The DPAPI-protected updater password contains a NUL character."
-    }
-    return ,([System.Text.UTF8Encoding]::new($false).GetBytes($utf16Text))
+    $passwordText = [Convert]::ToBase64String($Plaintext)
+    return ,([System.Text.UTF8Encoding]::new($false).GetBytes($passwordText))
 }
 
 function Read-DpapiPasswordUtf8Bytes {
@@ -268,10 +246,11 @@ function Read-DpapiPasswordUtf8Bytes {
 function ConvertTo-DpapiPasswordBlob {
     param([Parameter(Mandatory = $true)][string]$PasswordText)
 
-    if ($PasswordText.Contains([char]0)) {
-        throw "The updater password contains a NUL character."
+    $plaintext = ConvertFrom-StrictBase64 $PasswordText "updater password"
+    if ($plaintext.Length -eq 0 -or $plaintext.Length -gt $maxPasswordBytes) {
+        Clear-SecretBytes $plaintext
+        throw "The updater password does not contain valid base64-encoded key material."
     }
-    $plaintext = [System.Text.Encoding]::Unicode.GetBytes($PasswordText)
     try {
         return ,([System.Security.Cryptography.ProtectedData]::Protect(
             $plaintext,
@@ -983,7 +962,9 @@ function Invoke-SelfTest {
     }
     $syntheticKeyText = "untrusted comment: synthetic updater test key`n$([Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))"
     $syntheticKeyBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($syntheticKeyText)
-    $syntheticPasswordText = "合成测试-$([Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(12)))"
+    $syntheticPasswordText = [Convert]::ToBase64String(
+        [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+    )
     $syntheticPasswordBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($syntheticPasswordText)
     $passphraseBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(
         [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
@@ -1073,7 +1054,7 @@ function Invoke-SelfTest {
                 throw "The restored updater key files did not round trip."
             }
             if (-not [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals($roundTripPassword, $syntheticPasswordBytes)) {
-                throw "The UTF-16LE DPAPI password conversion self-test failed."
+                throw "The DPAPI password conversion self-test failed."
             }
         }
         finally {
