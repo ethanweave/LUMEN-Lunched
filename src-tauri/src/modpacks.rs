@@ -2271,6 +2271,9 @@ fn parse_archive_path_with_cancel(
         File::open(path).map_err(|error| format!("打开整合包 {} 失败：{error}", path.display()))?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| format!("解析 .mrpack ZIP 失败：{error}"))?;
+    archive
+        .validate_header_consistency()
+        .map_err(|error| format!(".mrpack ZIP 头信息不一致：{error}"))?;
     if archive.is_empty() || archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(format!(
             "整合包条目数量异常：{}（上限 {}）",
@@ -2292,7 +2295,10 @@ fn parse_archive_path_with_cancel(
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("读取整合包条目失败：{error}"))?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|error| format!("读取整合包条目名称失败：{error}"))?
+            .to_string();
         if raw_name.is_empty() || raw_name.contains('\\') {
             return Err(format!("整合包包含不安全条目路径：{raw_name}"));
         }
@@ -2998,6 +3004,9 @@ fn extract_overrides_to_staging(
     let file = File::open(archive_path).map_err(|error| format!("打开整合包归档失败：{error}"))?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| format!("解析整合包归档失败：{error}"))?;
+    archive
+        .validate_header_consistency()
+        .map_err(|error| format!("整合包归档头信息不一致：{error}"))?;
     let mut records = BTreeMap::new();
     let mut extracted_bytes = 0_u64;
 
@@ -3008,7 +3017,10 @@ fn extract_overrides_to_staging(
         let mut entry = archive
             .by_index(item.zip_index)
             .map_err(|error| format!("读取 overrides 条目 {} 失败：{error}", item.zip_name))?;
-        if entry.name() != item.zip_name || entry.name().ends_with('/') {
+        let entry_name = entry
+            .name()
+            .map_err(|error| format!("读取 overrides 条目名称 {} 失败：{error}", item.path))?;
+        if entry_name.as_ref() != item.zip_name.as_str() || entry_name.ends_with('/') {
             return Err(format!("overrides 条目索引不一致：{}", item.path));
         }
         let relative = PathBuf::from(item.path.replace('/', std::path::MAIN_SEPARATOR_STR));
