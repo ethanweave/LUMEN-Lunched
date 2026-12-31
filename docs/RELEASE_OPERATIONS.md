@@ -45,7 +45,7 @@ Tauri updater 签名只依赖仓库外保存的 minisign 私钥和私钥密码�
 
 ## 受保护备份工具
 
-`scripts/updater-key-backup.ps1` 不接收命令行明文口令，而是使用 PowerShell 安全提示读取至少 16 个字符的恢复口令。它将私钥内容和 Tauri 签名口令写入 AES-256-GCM 加密负载，使用 PBKDF2-HMAC-SHA256 和 600,000 次迭代派生密钥；备份 JSON 只包含公开头字段、随机盐、随机 nonce、密文与认证标签。当前 DPAPI 文件保存 32 字节随机密码材料，仓库既有发布流程把该材料的 Base64 表示作为 Tauri 签名口令；工具在内存中按此约定转换并校验往返结果。
+`scripts/updater-key-backup.ps1` 要求 PowerShell 7，不支持缺少所需 .NET 加密 API 的 Windows PowerShell 5.1。它不接收命令行明文口令，而是使用 PowerShell 安全提示读取至少 16 个字符的恢复口令。它将私钥内容和 Tauri 签名口令写入 AES-256-GCM 加密负载，使用 PBKDF2-HMAC-SHA256 和 600,000 次迭代派生密钥；备份 JSON 只包含公开头字段、随机盐、随机 nonce、密文与认证标签。当前 DPAPI 文件保存 32 字节随机密码材料，仓库既有发布流程把该材料的 Base64 表示作为 Tauri 签名口令；工具在内存中按此约定转换并校验往返结果。
 
 在准备加密备份的 Windows 开发环境，将目标路径指向独立离线介质。脚本要求当前密钥、DPAPI 密码、Node.js、pnpm 和仓库依赖可用：
 

@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet("Create", "Verify", "Restore", "SelfTest")]
     [string]$Command,
-    [string]$ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [string]$ProjectRoot,
     [string]$KeyPath,
     [string]$PasswordDpapiPath,
     [string]$BackupPath,
@@ -13,6 +13,16 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw "PowerShell 7 or newer is required. Open PowerShell 7 and run this script again."
+}
+if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
+    if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        throw "ProjectRoot is required when the script directory cannot be determined."
+    }
+    $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+}
 
 $backupFormat = "lumen-updater-backup"
 $backupVersion = 1
