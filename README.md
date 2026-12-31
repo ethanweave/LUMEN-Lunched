@@ -185,7 +185,7 @@ $env:TAURI_SIGNING_PRIVATE_KEY = "<UPDATER_PRIVATE_KEY_PATH_OR_CONTENT>"
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<UPDATER_PRIVATE_KEY_PASSWORD>"
 ```
 
-备份必须能够恢复私钥内容和密码，并定期在隔离环境中重新签名验证；不能只保存本机路径或绑定当前 Windows 用户与机器的 DPAPI 副本。完整步骤见 [发布运维手册](docs/RELEASE_OPERATIONS.md)。`scripts\verify-updater-signature.mjs` 使用 `src-tauri\tauri.conf.json` 内嵌公钥验证产物、可信注释及签名版本，测试签名可用 `pnpm test` 自动回归。
+备份必须能够恢复私钥内容和密码，并定期在隔离环境中重新签名验证；不能只保存本机路径或绑定当前 Windows 用户与机器的 DPAPI 副本。完整步骤见 [发布运维手册](docs/RELEASE_OPERATIONS.md)。`scripts\updater-key-backup.ps1` 提供安全提示口令的 `Create`、`Verify`、`Restore` 与合成数据 `SelfTest`，输出加密备份或新机器的私钥/DPAPI 材料后都会重新签名验证；`scripts\verify-updater-signature.mjs` 使用 `src-tauri\tauri.conf.json` 内嵌公钥验证产物、可信注释及签名版本，测试签名可用 `pnpm test` 自动回归。
 
 本仓库当前明确不进行 Windows Authenticode 签名，不要求代码签名证书、`signtool.exe`、证书指纹、PFX 或时间戳服务。因此 Windows EXE 和 NSIS Setup EXE 仍可能触发 SmartScreen“未知发布者”提示，也可能被企业应用控制策略拦截；这属于已接受的发行信任边界，不代表 Tauri 更新校验被取消。
 

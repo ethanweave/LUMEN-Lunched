@@ -43,6 +43,50 @@ Tauri updater 签名只依赖仓库外保存的 minisign 私钥和私钥密码�
 
 备份持有人应在仓库外记录非敏感元数据：备份日期、密钥 ID、存储位置标签、下一次复核日期和最近一次恢复演练结果。密钥 ID 可以公开，但不能代替秘密本身。
 
+## 受保护备份工具
+
+`scripts/updater-key-backup.ps1` 不接收命令行明文口令，而是使用 PowerShell 安全提示读取至少 16 个字符的恢复口令。它将私钥内容和转换后的 UTF-8 密码写入 AES-256-GCM 加密负载，使用 PBKDF2-HMAC-SHA256 和 600,000 次迭代派生密钥；备份 JSON 只包含公开头字段、随机盐、随机 nonce、密文与认证标签。
+
+在准备加密备份的 Windows 开发环境，将目标路径指向独立离线介质。脚本要求当前密钥、DPAPI 密码、Node.js、pnpm 和仓库依赖可用：
+
+```powershell
+.\scripts\updater-key-backup.ps1 Create `
+  -BackupPath "E:\LUMEN-Offline\updater-key-2026-12-31.lumen-backup.json"
+```
+
+`Create` 会：
+
+- 拒绝覆盖已有文件。
+- 在内存中读取私钥并解密当前 Windows 用户的 DPAPI 密码；密码支持 UTF-8 或 UTF-16LE 输入。
+- 安全提示输入并确认恢复口令。
+- 写入加密备份后立即重新读取并解密，然后在临时目录用恢复出的材料重新签名测试文件，并用仓库内嵌公钥验证签名。
+- 如果后置验证失败，删除本次生成但未通过验证的备份。
+
+恢复口令应保存在与备份分离的密码管理器或离线记录中；备份与该口令不能存放在同一份可同时取得的介质上。
+
+在隔离 Windows 环境或失窃后的新机器上，可以只读验证备份，不写出私钥文件：
+
+```powershell
+.\scripts\updater-key-backup.ps1 Verify `
+  -BackupPath "E:\LUMEN-Offline\updater-key-2026-12-31.lumen-backup.json"
+```
+
+`Verify` 只在内存中解密，生成临时测试签名并验证，不恢复密钥文件。需要真正迁移签名能力时，把材料恢复到全新、私有的目录：
+
+```powershell
+.\scripts\updater-key-backup.ps1 Restore `
+  -BackupPath "E:\LUMEN-Offline\updater-key-2026-12-31.lumen-backup.json" `
+  -RestoreDirectory "$env:USERPROFILE\.tauri"
+```
+
+`Restore` 拒绝覆盖已有文件，恢复 `lumen-launcher-updater.key`、原始 Tauri 封装格式的 `lumen-launcher-updater.key.pub`，并使用新机器当前 Windows 用户的 DPAPI 重新封装 `lumen-launcher-updater.password.dpapi`。随后它从磁盘重新读取恢复结果并完成签名验证；验证失败会删除本次创建的文件。`Verify` 与 `Restore` 可使用 `-ExpectedVersion` 显式绑定演练版本，省略时使用当前 `package.json` 版本。
+
+开发者可用合成数据运行工具自测，不需要也不读取真实密钥：
+
+```powershell
+.\scripts\updater-key-backup.ps1 SelfTest
+```
+
 ## 恢复演练
 
 恢复演练应在一次性 Windows 虚拟机、Windows Sandbox 或新的隔离 Windows 用户中完成，不复用开发机或正式用户的 Lumen 数据目录。
