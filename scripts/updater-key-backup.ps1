@@ -626,6 +626,7 @@ function Write-RestoredUpdaterMaterial {
         }
     }
     catch {
+        $originalError = $_
         if ($createdPassword) {
             Remove-Item -LiteralPath $passwordOutput -Force -ErrorAction SilentlyContinue
         }
@@ -635,7 +636,16 @@ function Write-RestoredUpdaterMaterial {
         if ($createdKey) {
             Remove-Item -LiteralPath $keyOutput -Force -ErrorAction SilentlyContinue
         }
-        throw
+        $remaining = @()
+        foreach ($path in @($keyOutput, $publicKeyOutput, $passwordOutput)) {
+            if (Test-Path -LiteralPath $path) {
+                $remaining += $path
+            }
+        }
+        if ($remaining.Count -gt 0) {
+            throw "Writing restored updater material failed ($($originalError.Exception.Message)), and cleanup could not remove: $($remaining -join ', '). Delete those files immediately."
+        }
+        throw $originalError
     }
 }
 
@@ -659,7 +669,6 @@ function Invoke-UpdaterSigningDrill {
     [void][System.IO.Directory]::CreateDirectory($drillDirectory)
     $payloadPath = Join-Path $drillDirectory "payload.bin"
     $signaturePath = "$payloadPath.sig"
-    $logPath = Join-Path $drillDirectory "signer.log"
     $environmentNames = @(
         "TAURI_SIGNING_PRIVATE_KEY",
         "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
@@ -681,7 +690,7 @@ function Invoke-UpdaterSigningDrill {
 
         Push-Location -LiteralPath $Root
         $pushed = $true
-        & pnpm exec tauri signer sign $payloadPath --app-version $Version *> $logPath
+        & pnpm exec tauri signer sign $payloadPath --app-version $Version *> $null
         if ($LASTEXITCODE -ne 0) {
             throw "The restored updater key could not sign the drill payload (exit code $LASTEXITCODE)."
         }
@@ -773,10 +782,14 @@ function Invoke-Create {
         Write-Host "Created at UTC: $([DateTimeOffset]::FromUnixTimeMilliseconds($createdAtUnixMs).ToString('O', [System.Globalization.CultureInfo]::InvariantCulture))"
     }
     catch {
+        $originalError = $_
         if ($created -and (Test-Path -LiteralPath $backupFull)) {
             Remove-Item -LiteralPath $backupFull -Force -ErrorAction SilentlyContinue
         }
-        throw
+        if ($created -and (Test-Path -LiteralPath $backupFull)) {
+            throw "Updater backup verification failed ($($originalError.Exception.Message)), and the unverified backup could not be removed: $backupFull. Delete it manually."
+        }
+        throw $originalError
     }
     finally {
         Clear-SecretBytes $keyBytes
@@ -858,6 +871,7 @@ function Invoke-Restore {
     if ($restoreFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Warning "The restored key material is being written inside the project workspace. Use a private, isolated directory and remove it after verification."
     }
+    Write-Warning "Restored key files inherit the target directory ACL. Ensure only the intended Windows user can read $restoreFull."
 
     $publicKey = Get-EmbeddedUpdaterPublicKey $root
     $document = Read-BackupDocument $backupFull
@@ -905,6 +919,7 @@ function Invoke-Restore {
         Write-Host "DPAPI password: $($restoredFiles.PasswordDpapiPath)"
     }
     catch {
+        $originalError = $_
         if ($null -ne $restoredFiles) {
             foreach ($path in @($restoredFiles.PasswordDpapiPath, $restoredFiles.PublicKeyPath, $restoredFiles.KeyPath)) {
                 if (Test-Path -LiteralPath $path) {
@@ -912,7 +927,18 @@ function Invoke-Restore {
                 }
             }
         }
-        throw
+        if ($null -ne $restoredFiles) {
+            $remaining = @()
+            foreach ($path in @($restoredFiles.KeyPath, $restoredFiles.PublicKeyPath, $restoredFiles.PasswordDpapiPath)) {
+                if (Test-Path -LiteralPath $path) {
+                    $remaining += $path
+                }
+            }
+            if ($remaining.Count -gt 0) {
+                throw "Restored updater material verification failed ($($originalError.Exception.Message)), and cleanup could not remove: $($remaining -join ', '). Delete those files immediately."
+            }
+        }
+        throw $originalError
     }
     finally {
         Clear-SecretBytes $passphraseBytes
