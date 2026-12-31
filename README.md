@@ -2,7 +2,7 @@
 
 LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、Rust、React、TypeScript 与 Tailwind CSS 构建。界面采用中性色设计体系和 Windows 系统字体，提供实例、Mods、整合包、下载与设置五个主页面。
 
-当前源码以 **1.3.1** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.3.0 新增自动内存 Resolver、Minecraft 原生 JVM 参数所有权与统一只读预览：新实例默认按可用物理内存自动分配，Mod 数量只提供负荷提示，实际启动前重新采样并执行压力校验；旧实例已保存的手动值原样保留。v1.3.1 是不改变界面或游戏能力的维护发行版，改进最终产物校验与失败回滚，并继续通过同一 Tauri 更新链路交付；当前主分支随后明确放弃 Windows Authenticode 签名，只保留强制 Tauri 更新包签名。历史 0.10.0、1.0.0、1.1.0、1.2.0 与 1.3.0 发行包继续作为不可变交付保留。
+当前源码以 **1.3.2** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.3.0 新增自动内存 Resolver、Minecraft 原生 JVM 参数所有权与统一只读预览：新实例默认按可用物理内存自动分配，Mod 数量只提供负荷提示，实际启动前重新采样并执行压力校验；旧实例已保存的手动值原样保留。v1.3.1 是不改变界面或游戏能力的发布工程维护版；v1.3.2 是安全与运维维护版，升级 ZIP 解析并拒绝不一致归档头，完善更新私钥备份/恢复验证，不改变界面或玩法。当前发布策略明确放弃 Windows Authenticode 签名，只保留强制 Tauri 更新包签名。历史 0.10.0、1.0.0、1.1.0、1.2.0、1.3.0 与 1.3.1 发行包继续作为不可变交付保留。
 
 v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补齐 Java 25 安装入口，并接入带签名校验的 Tauri 自动更新链路；从 v1.2.0 起，使用 NSIS 安装版的可信用户会在后续版本发布时收到更新提示并可从设置页安装，v1.1.0 及更早版本仍需手动安装一次兼容更新器的版本。
 
@@ -193,11 +193,12 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<UPDATER_PRIVATE_KEY_PASSWORD>"
 
 ## 发行与签名
 
+- v1.3.2 安全维护发行物包含 `LUMEN-Launcher-1.3.2-Windows-x64-Setup.exe`（`6,768,672` 字节，SHA-256 `39046dc08fa43b74728e6bb02aa83e94891652fe0cc110f6597b680453c28c42`）、便携 ZIP（`10,733,794` 字节，SHA-256 `5bf4b3a6a67028b05576b903880b5cfff2fbddfa86e201246e2c12a427352520`）、未压缩便携目录、`SHA256SUMS-1.3.2.txt`、`latest-1.3.2.json` 与 Setup EXE updater `.sig`，并由 GitHub Release 上传同字节的 `latest.json` 供现有用户更新。便携目录中的主 EXE 为 `34,829,824` 字节，SHA-256 `2f8eb8f59fbe5c06ac0929d29e15cd3176891a534bcd14f3acbab1daa9e51fa3`。
 - v1.3.1 维护发行物沿用 `LUMEN-Launcher-1.3.1-Windows-x64-Setup.exe`（`6,594,074` 字节，SHA-256 `1c54c204f62a5f4921e5e943503dd88c1eaa8d6dd35b0fa11f6a0d7e0fa22d58`）、便携 ZIP（`10,443,497` 字节，SHA-256 `83098bec45e145f77d9b6b5efea03132878de93558704a55903c7138208d8d6e`）、未压缩便携目录、`SHA256SUMS-1.3.1.txt`、`latest-1.3.1.json` 与 Setup EXE updater `.sig`，并由 GitHub Release 上传同字节的 `latest.json` 供现有用户更新。便携目录中的主 EXE 为 `34,130,432` 字节，SHA-256 `7ae714235aa35fe98b1a0a36589a869b07cc37657c8e3f3db438825e84bf94ca`。
 - v1.3.0 发行物为可直接下载运行的 `LUMEN-Launcher-1.3.0-Windows-x64-Setup.exe`、便携包 `LUMEN-Launcher-1.3.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.3.0.txt`、`latest-1.3.0.json` 与 Setup EXE 的 updater `.sig`。GitHub Release 同时保留版本化清单并上传同字节的 `latest.json`；程序固定从 `releases/latest/download/latest.json` 检查更新。
 - v1.2.0 历史发行物保留为 `LUMEN-Launcher-1.2.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.2.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup EXE 的 updater `.sig`，不覆盖、不修改。
 - v1.1.0 Setup EXE 是 NSIS 单文件安装器，无需单独下载 WebView2Loader.dll；便携 ZIP 解压后需保持 `lumen-launcher.exe` 与 `WebView2Loader.dll` 同目录。
-- 当前发布策略明确不进行 Windows Authenticode 签名，v1.3.0 与 v1.3.1 便携 EXE 和 Setup EXE 的 Authenticode 状态均为 `NotSigned`。Tauri updater 签名正常启用且拒绝未签名或版本不匹配的更新包，但不得把这两个版本描述为已通过 Authenticode 签名。
+- 当前发布策略明确不进行 Windows Authenticode 签名，v1.3.0、v1.3.1 与 v1.3.2 便携 EXE 和 Setup EXE 的 Authenticode 状态均为 `NotSigned`。Tauri updater 签名正常启用且拒绝未签名或版本不匹配的更新包，但不得把这些版本描述为已通过 Authenticode 签名。
 - v1.1.0 历史发行物保留为 `LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.1.0-Windows-x64.zip`、便携目录与 `SHA256SUMS-1.1.0.txt`，不覆盖、不修改；其 Setup EXE 的 SHA-256 为 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`，便携 ZIP 的 SHA-256 为 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`。
 - v1.0.0 历史发行物保留为 `LUMEN-Launcher-1.0.0-Windows-x64/`、`LUMEN-Launcher-1.0.0-Windows-x64.zip` 与 `SHA256SUMS-1.0.0.txt`，不覆盖、不修改。
 - v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。

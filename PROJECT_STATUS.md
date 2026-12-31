@@ -2,9 +2,9 @@
 
 ## 当前基线
 
-- 产品基线版本：`1.3.1`。
-- 当前开发阶段：在 Phase 2 五页界面、Phase 2.4A 可靠性修复与 v1.2.0 自动更新链路基础上，v1.3.0 接入自动内存 Resolver、Minecraft 原生 JVM 参数治理和统一只读预览；v1.3.1 是发布工程维护版本，不改变界面、账号、下载或游戏启动行为。v1.3.1 提供 Windows x64 Setup EXE、便携 ZIP、校验清单与静态更新清单；当前主分支明确放弃 Windows Authenticode 签名，只强制保留 Tauri 更新包签名。
-- `v1.2.0` 及其更早发行物保持为不可变历史交付；仓库外的同一把更新私钥继续用于 v1.3.0 与 v1.3.1 的 Tauri 更新包签名。GitHub Release 资产状态以仓库 Releases 为准。
+- 产品基线版本：`1.3.2`。
+- 当前开发阶段：在 Phase 2 五页界面、Phase 2.4A 可靠性修复与 v1.2.0 自动更新链路基础上，v1.3.0 接入自动内存 Resolver、Minecraft 原生 JVM 参数治理和统一只读预览；v1.3.1 是发布工程维护版本；v1.3.2 是安全与运维维护版本，升级 ZIP 解析并拒绝不一致归档头，完善更新私钥备份/恢复验证，不改变界面、账号、下载或游戏启动行为。v1.3.2 提供 Windows x64 Setup EXE、便携 ZIP、校验清单与静态更新清单；当前主分支明确放弃 Windows Authenticode 签名，只强制保留 Tauri 更新包签名。
+- `v1.2.0` 及其更早发行物保持为不可变历史交付；仓库外的同一把更新私钥继续用于 v1.3.0、v1.3.1 与 v1.3.2 的 Tauri 更新包签名。GitHub Release 资产状态以仓库 Releases 为准。
 - ZIP 解析与归档依赖已升级至 `zip 9.10.1`，修复 GitHub Dependabot 对旧版解析器差分、符号链接目标处理与 AES HMAC 报告的安全告警；4 处条目名称读取已适配返回 `Result` 的新 API，6 个不可信 `ZipArchive` 入口均调用 `validate_header_consistency` 拒绝本地头与中央目录不一致、重叠条目、重复名称或未登记本地头的归档。新增双头部名称不一致回归测试，确认解压失败且不会写入任何一个目标名。
 - 当前界面包含实例、Mods、整合包、下载与设置五个主页面。
 - 当前源码没有新增 Mock 页面或演示实例；首次启动的实例库为空。
@@ -150,6 +150,16 @@
 - 当时新增了 `.github/workflows/signed-release.yml` 手动受保护签名工作流：只接受已存在且与项目版本一致的版本标签，在 `authenticode-signing` Environment 中临时导入 PKCS#12 证书，运行默认门禁的完整发布构建，校验 EXE/Setup EXE 的可信 Authenticode、签名者指纹与 RFC 3161 时间戳，整理含同字节 `latest.json` 的 6 个发布资产为 Actions artifact，并在 `always()` 中清理临时 PFX 与运行器证书。该认证方法不符合 2023 年起公共代码签名私钥必须由硬件或托管 HSM 保护的要求，当前主分支已移除该工作流和全部 PFX 配置。
 - 在删除该工作流前，仓库与 GitHub 仍未配置 Environment、证书 Secret 或受信任 Code Signing 证书，因此上述工作流只完成了工程准备，未生成签名构建；已发布的 v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
 
+### v1.3.2 安全与发布运维维护
+
+- `v1.3.1..v1.3.2` 未修改界面交互或游戏玩法；产品侧变化集中在 ZIP 依赖、归档入口校验和相关回归测试，另补齐更新私钥备份/恢复与仓库治理工具。
+- `zip` 从 `2.6.1` 升级到 `9.10.1`，适配 `entry.name()` 返回 `Result` 的 4 处调用；Java Runtime、整合包解析与 overrides、Mod JAR/内嵌 JAR 及 Native 解压共 6 个不可信 `ZipArchive` 入口均调用 `validate_header_consistency`，拒绝本地头与中央目录不一致、重叠条目、重复名称或未登记本地头。新增双头部名称不一致回归测试。
+- GitHub Dependabot 对旧版 `zip` 的 1 条 critical、1 条 high 与 1 条 moderate 告警均已修复，主分支开放告警为 0；Dependabot alerts、security updates、`main` 规则集与 `v*` 标签规则集均已启用。
+- 更新私钥工具已在实际 `Removable` USB 介质创建并验证 `1,217` 字节 AES-256-GCM/PBKDF2 加密备份，密钥 ID 为 `e8ae7e50186d70a8`；`Create` 写入后从介质读回并重新签名验证版本 `1.3.1`。独立干净 Windows 用户或虚拟机中的跨环境 `Restore` 尚未执行。
+- 发布门禁通过：前端 `6` 个文件、`22` 个用例，签名工具 `6` 个用例，TypeScript、Vite Release、`cargo fmt --check`、Clippy `-D warnings`、Rust 全量目标测试 `179 passed / 0 failed / 11 ignored`、Tauri Release、NSIS 封装和第三方许可证语料（`307` 个 Rust 包、`9` 个 npm 包、`207` 份去重正文）。
+- 生成 `v1.3.2` 便携目录（主 EXE `34,829,824` 字节，SHA-256 `2f8eb8f59fbe5c06ac0929d29e15cd3176891a534bcd14f3acbab1daa9e51fa3`）、便携 ZIP（`10,733,794` 字节，SHA-256 `5bf4b3a6a67028b05576b903880b5cfff2fbddfa86e201246e2c12a427352520`）、NSIS Setup EXE（`6,768,672` 字节，SHA-256 `39046dc08fa43b74728e6bb02aa83e94891652fe0cc110f6597b680453c28c42`）、Setup updater `.sig`（`444` 字节）与 `latest-1.3.2.json`（`972` 字节，SHA-256 `087ddbd9a567dff9e9b6be6c7df2863198bc43bdd83f9b0637e70626ddaeffd6`）。
+- Setup updater 签名已用内嵌公钥验证，密钥 ID `e8ae7e50186d70a8`、签名版本 `1.3.2`；清单签名与 `.sig` 一致。便携 ZIP 解压后的 `7` 个文件与便携目录逐文件 SHA-256 一致；`SHA256SUMS-1.3.2.txt` 三项哈希一致。主 EXE 与 Setup EXE 文件版本、产品版本均为 `1.3.2`，Authenticode 均为 `NotSigned`；`v1.3.1` 及更早资产哈希未变。
+
 ### v1.3.1 发布工程维护与可更新发行
 
 - `v1.3.0..v1.3.1` 没有修改 `src/` 或 `src-tauri/src/` 下的产品行为；界面、账号、下载、自动内存与游戏启动源码保持一致，差异限于版本字段、发布与签名工作流、发布脚本及项目文档。
@@ -184,6 +194,8 @@
 - v1.1.0 便携目录：`outputs/LUMEN-Launcher-1.1.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.1.0-Windows-x64.zip`（`9,766,221` 字节，SHA-256 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`）；Setup EXE：`outputs/LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`（`6,280,179` 字节，SHA-256 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`）；校验清单：`outputs/SHA256SUMS-1.1.0.txt`。
 - v1.1.0 主 EXE：`31,956,480` 字节，SHA-256 `341a4ec85a0babd2aa1346b3a4900f2117e2999166a2b944a24238246fafe0f7`；ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致。Setup EXE 的 Authenticode 为 `NotSigned`，可单文件安装；便携 ZIP 的 EXE 与 DLL 必须保存在同一目录。
 - v1.2.0 发行物写入独立的 `LUMEN-Launcher-1.2.0-Windows-x64/`、Setup EXE、便携 ZIP、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup updater `.sig`；GitHub Release 同时上传版本化清单与同字节的 `latest.json` 资产供更新器解析，不覆盖 v1.0.0 或 v1.1.0 资产。
+- v1.3.2 发行物写入独立的 `LUMEN-Launcher-1.3.2-Windows-x64/`、`LUMEN-Launcher-1.3.2-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.3.2-Windows-x64.zip`、`SHA256SUMS-1.3.2.txt`、`latest-1.3.2.json` 与 Setup updater `.sig`；不覆盖任何历史资产。
+- v1.3.2 主 EXE、便携 ZIP、Setup EXE 与更新清单的 SHA-256 见上方 `v1.3.2` 验证记录；主 EXE 与 Setup EXE 的 Authenticode 均为 `NotSigned`，但 Tauri updater 签名已用内嵌公钥验证且绑定 `version:1.3.2`。
 - v1.3.1 发行物写入独立的 `LUMEN-Launcher-1.3.1-Windows-x64/`、`LUMEN-Launcher-1.3.1-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.3.1-Windows-x64.zip`、`SHA256SUMS-1.3.1.txt`、`latest-1.3.1.json` 与 Setup updater `.sig`；不覆盖任何历史资产。
 - v1.3.1 主 EXE、便携 ZIP、Setup EXE 与更新清单的 SHA-256 见上方 `v1.3.1` 验证记录；主 EXE 与 Setup EXE 的 Authenticode 均为 `NotSigned`，但 Tauri updater 签名已用内嵌公钥验证且绑定 `version:1.3.1`。
 - v1.3.0 发行物写入独立的 `LUMEN-Launcher-1.3.0-Windows-x64/`、`LUMEN-Launcher-1.3.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.3.0-Windows-x64.zip`、`SHA256SUMS-1.3.0.txt`、`latest-1.3.0.json` 与 Setup updater `.sig`；不覆盖任何历史资产。
