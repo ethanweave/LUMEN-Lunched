@@ -55,6 +55,10 @@ jobs:
         shell: pwsh
         run: ./scripts/generate-third-party-licenses.ps1 -OutputPath "$env:RUNNER_TEMP\THIRD-PARTY-LICENSES.txt"
 
+      - name: Updater key backup tool self-test
+        shell: pwsh
+        run: ./scripts/updater-key-backup.ps1 SelfTest
+
       - name: Tauri release build
         env:
           LUMEN_MICROSOFT_CLIENT_ID: 00000000-0000-0000-0000-000000000000
