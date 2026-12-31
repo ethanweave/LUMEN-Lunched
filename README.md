@@ -80,7 +80,7 @@ v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补�
 - 桌面版启动时会静默检查 GitHub Releases 的 `latest.json`；发现新版本后在现有 Toast 中提示，并可在“设置 → 应用信息”查看版本说明、下载进度和安装入口。更新不会强制安装。
 - 更新包必须通过内嵌公钥的 Tauri minisign 签名校验，`requireSignedVersion` 同时要求签名绑定的版本与清单一致，拒绝未签名、被替换或伪造降级的更新包。该签名与应用 EXE 的 Windows Authenticode 签名是两套独立机制。
 - 下载采用 15 分钟总超时并显示累计进度；安装会启动被动模式 NSIS 安装器并自动重启 LUMEN。启动中、运行中或游戏状态尚未从磁盘恢复时禁止安装，避免覆盖更新与游戏生命周期交叠。
-- v1.2.0 安装包及后续版本的更新私钥只保存在仓库外并使用用户级加密保护；仓库只包含公钥。丢失私钥或保护密码后无法再向既有用户签名发布后续更新，因此必须单独安全备份。
+- v1.2.0 安装包及后续版本的更新私钥只保存在仓库外并使用用户级加密保护；仓库只包含公钥。丢失私钥或保护密码后无法再向既有用户签名发布后续更新，因此必须单独安全备份；备份内容和隔离恢复演练见 [发布运维手册](docs/RELEASE_OPERATIONS.md)。
 - v1.3.0 是 v1.2.0 之后首个使用现有自动更新链路交付的版本；跨版本实际下载、安装与重启的验收结果单独记录在 `PROJECT_STATUS.md`，不以单元测试或本地构建结果替代真实验收。v1.3.1 继续使用同一签名更新链路和更新私钥。
 
 ## 技术架构
@@ -166,6 +166,8 @@ git diff --check
 
 `.github/workflows/ci.yml` 在 Windows runner 上重复上述检查，执行前端交互回归和离线许可证语料生成，并用全零占位标识验证 Tauri 构建与发布脚本预演；CI 产物不对外发布。
 
+仓库规则集 `Protect main` 要求 `main` 的变更经过 PR、解决审查讨论并通过最新基线上的 `verify-windows`；`Protect release tags` 禁止删除、移动或强推 `v*` 标签。`.github/dependabot.yml` 每周检查 Cargo、pnpm/npm 和 GitHub Actions 更新，Dependabot alerts 与 security updates 已启用；依赖 PR 与其他变更一样必须通过 CI。
+
 修改页面后必须启动真实 Tauri 窗口，在 Light、Dark、System 三种模式和 Windows 减少动态效果下检查正常、悬停、按下、禁用、加载、成功与错误状态，并复验原有业务功能。真实 Minecraft 启动、账号与服务端下载测试默认被忽略，需要对应网络、Java、Minecraft 数据与凭据，不能由普通单元测试代替。
 
 构建发行版本前按部署环境提供 LUMEN 自己的公开 Microsoft 应用标识：
@@ -182,6 +184,8 @@ $env:LUMEN_MICROSOFT_CLIENT_ID = "<LUMEN_APPLICATION_ID>"
 $env:TAURI_SIGNING_PRIVATE_KEY = "<UPDATER_PRIVATE_KEY_PATH_OR_CONTENT>"
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<UPDATER_PRIVATE_KEY_PASSWORD>"
 ```
+
+备份必须能够恢复私钥内容和密码，并定期在隔离环境中重新签名验证；不能只保存本机路径或绑定当前 Windows 用户与机器的 DPAPI 副本。完整步骤见 [发布运维手册](docs/RELEASE_OPERATIONS.md)。`scripts\verify-updater-signature.mjs` 使用 `src-tauri\tauri.conf.json` 内嵌公钥验证产物、可信注释及签名版本，测试签名可用 `pnpm test` 自动回归。
 
 本仓库当前明确不进行 Windows Authenticode 签名，不要求代码签名证书、`signtool.exe`、证书指纹、PFX 或时间戳服务。因此 Windows EXE 和 NSIS Setup EXE 仍可能触发 SmartScreen“未知发布者”提示，也可能被企业应用控制策略拦截；这属于已接受的发行信任边界，不代表 Tauri 更新校验被取消。
 
