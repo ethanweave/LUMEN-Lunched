@@ -522,22 +522,36 @@ mod tests {
     use std::ffi::c_void;
     use std::time::Instant;
 
+    const SLEEPER_PID_FILE_ENV: &str = "LUMEN_FORGE_TEST_PID_FILE";
+
     fn sleeper_command(pid_file: &Path) -> tokio::process::Command {
-        let literal = pid_file.display().to_string().replace('\'', "''");
-        let script = format!(
-            "[System.IO.File]::WriteAllText('{literal}', [string]$PID); Start-Sleep -Seconds 30"
-        );
-        let mut command = tokio::process::Command::new("powershell.exe");
+        let executable = std::env::current_exe().expect("resolve test executable");
+        let mut command = tokio::process::Command::new(executable);
         command
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args([
+                "--ignored",
+                "--exact",
+                "forge::tests::forge_installer_sleeper_helper",
+                "--nocapture",
+            ])
+            .env(SLEEPER_PID_FILE_ENV, pid_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         command
     }
 
+    #[test]
+    #[ignore = "helper process for Forge installer timing tests"]
+    fn forge_installer_sleeper_helper() {
+        let pid_file =
+            std::env::var_os(SLEEPER_PID_FILE_ENV).expect("Forge sleeper PID file is required");
+        fs::write(&pid_file, std::process::id().to_string()).expect("write Forge sleeper PID");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
     async fn wait_for_pid_file(path: &Path) -> u32 {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             if let Ok(content) = fs::read_to_string(path) {
                 if let Ok(pid) = content.trim().parse::<u32>() {
@@ -593,7 +607,7 @@ mod tests {
                 wait_for_forge_installer(
                     sleeper_command(&pid_file),
                     &cancel,
-                    Duration::from_secs(2),
+                    Duration::from_secs(5),
                 ),
                 wait_for_pid_file(&pid_file),
             )
