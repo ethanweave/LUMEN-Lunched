@@ -164,6 +164,14 @@
 - 使用隔离产品标识 `com.lumen.launcher.update.acceptance.20261231` 与仅监听 `127.0.0.1:18131` 的签名更新源完成 `1.3.0 → 1.3.1` 真实 Tauri/NSIS 更新验收：界面先显示“版本 1.3.0”和“发现新版本 v1.3.1，可下载并安装”；下载时本地服务记录 `latest.json` 与 `v1.3.1-setup.exe` 请求，更新包通过内嵌正式公钥验证且签名绑定 `version:1.3.1`；NSIS 自动安装并重启后，测试目录 EXE 与卸载登记均为 `1.3.1`，新进程来自测试目录，界面显示“版本 1.3.1”和“当前已是最新版本”。证据保存在忽略目录 `work/update-acceptance-20261231/acceptance.json`。
 - 上述更新验收前后，正式 `%APPDATA%\com.lumen.launcher` 与 `%LOCALAPPDATA%\com.lumen.launcher` 的 `323` 个文件按路径、大小、修改时间与 SHA-256 逐项一致；正式安装 EXE 的 `1.3.1` 版本与 SHA-256 未变。测试安装、卸载登记、快捷方式和本地服务均已清理，测试 AppData 原样保留在忽略目录 `work/update-acceptance-20261231/isolated-appdata/`。该验收验证了隔离环境下的真实签名更新、安装和重启链路，不等同于通过公网 GitHub Release 入口执行的生产用户升级，也不改变测试包与已发布 v1.3.1 包仍为 Authenticode `NotSigned` 的事实。
 
+### 发布运维与仓库治理加固
+
+- GitHub 规则集 `Protect main` 已对 `refs/heads/main` 生效：禁止删除和强推，要求通过 PR、解决审查讨论，并通过最新基线上的 GitHub Actions `verify-windows` 检查；规则集没有绕过主体。规则集 `Protect release tags` 对 `refs/tags/v*` 禁止删除、移动和强推。配置详情记录在 `docs/RELEASE_OPERATIONS.md`。
+- Dependabot alerts 与 Dependabot security updates 已启用；提交 `4f8f03d` 合并了 Cargo、pnpm/npm 和 GitHub Actions 的每周检查配置。GitHub 已识别该配置并自动生成首个更新 PR 批次，说明定时版本更新链路实际生效；每条更新仍须经过同一 `verify-windows` 门禁。
+- 新增 `scripts/verify-updater-signature.mjs`，直接读取 `src-tauri/tauri.conf.json` 的内嵌公钥，验证 Tauri minisign 产物的文件签名、可信注释全局签名、密钥 ID 和签名版本；`pnpm test` 增加 `6` 个 Node 自测，覆盖有效签名、内容篡改、错误密钥、版本不匹配、缺失签名版本和可信注释篡改。该工具对已发布 v1.3.1 Setup EXE 及其 `.sig` 的只读校验通过，密钥 ID 为 `e8ae7e50186d70a8`，签名版本为 `1.3.1`。
+- 新增 `docs/RELEASE_OPERATIONS.md`，明确更新私钥必须恢复到可完成签名的密钥内容和密码，不能把本机路径或绑定当前 Windows 用户与机器的 DPAPI 副本当作离线灾备；文档给出隔离环境重新签名、公钥复验、记录结果和密钥轮换流程。
+- 本节改动通过 `pnpm test`（前端 `6` 个文件、`22` 个用例及签名工具 `6` 个用例）、TypeScript、Vite Release、`cargo fmt --check`、Clippy `-D warnings` 与 Rust 全量目标测试 `178 passed / 0 failed / 11 ignored`。真实离线私钥备份与从备份恢复的重新签名演练仍需密钥持有人在实际离线介质上完成，尚未标记为通过。
+
 ## 发行与签名状态
 
 - 当前发布策略明确为未进行 Windows Authenticode 签名：`.github/workflows/signed-release.yml` 已删除，`scripts/build-release.ps1` 不再接受证书指纹、PFX、`signtool.exe` 或时间戳配置，也不再需要 `-AllowUnsigned`。Windows EXE 与 Setup EXE 的 Authenticode 状态保持 `NotSigned`，可能触发 SmartScreen“未知发布者”提示或被企业应用控制策略拦截；这是已接受的发行信任边界，不是游戏功能或自动更新故障。

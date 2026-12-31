@@ -14,7 +14,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "vitest run",
+    "test": "vitest run && node --test scripts/verify-updater-signature.selftest.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
