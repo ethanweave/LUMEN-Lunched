@@ -85,6 +85,26 @@ function ConvertTo-FullPath {
     return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
 }
 
+function Resolve-ToolExecutable {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$BundledRelativePath
+    )
+
+    $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $command) {
+        return $command.Source
+    }
+
+    $dependenciesRoot = Split-Path (Split-Path $PSHOME -Parent) -Parent
+    $bundled = Join-Path $dependenciesRoot $BundledRelativePath
+    if (Test-Path -LiteralPath $bundled -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $bundled).Path
+    }
+    throw "$Name is required for the updater signing drill and was not found on PATH or beside the current PowerShell runtime."
+}
+
 function Clear-SecretBytes {
     param([AllowNull()][byte[]]$Bytes)
 
@@ -657,12 +677,8 @@ function Invoke-UpdaterSigningDrill {
         [Parameter(Mandatory = $true)][string]$Version
     )
 
-    if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
-        throw "pnpm is required for the updater signing drill."
-    }
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-        throw "Node.js is required for updater signature verification."
-    }
+    $pnpm = Resolve-ToolExecutable -Name "pnpm" -BundledRelativePath "bin/fallback/pnpm.cmd"
+    $node = Resolve-ToolExecutable -Name "node" -BundledRelativePath "node/bin/node.exe"
 
     $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
     $drillDirectory = Join-Path $tempRoot "lumen-updater-drill-$([guid]::NewGuid().ToString('N'))"
@@ -671,7 +687,8 @@ function Invoke-UpdaterSigningDrill {
     $signaturePath = "$payloadPath.sig"
     $environmentNames = @(
         "TAURI_SIGNING_PRIVATE_KEY",
-        "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+        "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+        "PATH"
     )
     $previousEnvironment = @{}
     foreach ($name in $environmentNames) {
@@ -687,16 +704,25 @@ function Invoke-UpdaterSigningDrill {
         )
         [Environment]::SetEnvironmentVariable("TAURI_SIGNING_PRIVATE_KEY", $PrivateKeyText, "Process")
         [Environment]::SetEnvironmentVariable("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", $PasswordText, "Process")
+        $pathPrefix = @(
+            (Split-Path $node -Parent),
+            (Split-Path $pnpm -Parent)
+        ) -join [System.IO.Path]::PathSeparator
+        $previousPath = $previousEnvironment["PATH"]
+        if (-not [string]::IsNullOrWhiteSpace($previousPath)) {
+            $pathPrefix = "$pathPrefix$([System.IO.Path]::PathSeparator)$previousPath"
+        }
+        [Environment]::SetEnvironmentVariable("PATH", $pathPrefix, "Process")
 
         Push-Location -LiteralPath $Root
         $pushed = $true
-        & pnpm exec tauri signer sign $payloadPath --app-version $Version *> $null
+        & $pnpm exec tauri signer sign $payloadPath --app-version $Version *> $null
         if ($LASTEXITCODE -ne 0) {
             throw "The restored updater key could not sign the drill payload (exit code $LASTEXITCODE)."
         }
 
         $verifier = Join-Path $Root "scripts/verify-updater-signature.mjs"
-        $verificationOutput = & node $verifier --file $payloadPath --signature $signaturePath --expected-version $Version 2>&1
+        $verificationOutput = & $node $verifier --file $payloadPath --signature $signaturePath --expected-version $Version 2>&1
         if ($LASTEXITCODE -ne 0) {
             throw "The restored updater signature did not verify against the embedded public key."
         }
@@ -950,6 +976,11 @@ function Invoke-SelfTest {
     $root = (Resolve-Path -LiteralPath $ProjectRoot).Path
     $publicKey = Get-EmbeddedUpdaterPublicKey $root
     $keyId = $publicKey.KeyId
+    $resolvedPnpm = Resolve-ToolExecutable -Name "pnpm" -BundledRelativePath "bin/fallback/pnpm.cmd"
+    $resolvedNode = Resolve-ToolExecutable -Name "node" -BundledRelativePath "node/bin/node.exe"
+    if (-not (Test-Path -LiteralPath $resolvedPnpm -PathType Leaf) -or -not (Test-Path -LiteralPath $resolvedNode -PathType Leaf)) {
+        throw "The updater backup tool could not resolve pnpm and Node.js."
+    }
     $syntheticKeyText = "untrusted comment: synthetic updater test key`n$([Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))"
     $syntheticKeyBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($syntheticKeyText)
     $syntheticPasswordText = "合成测试-$([Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(12)))"
