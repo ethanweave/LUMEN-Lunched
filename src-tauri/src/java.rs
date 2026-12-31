@@ -2567,6 +2567,9 @@ where
         .map_err(|error| format!("打开 Java Runtime 压缩包失败：{error}"))?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| format!("解析 Java Runtime ZIP 失败：{error}"))?;
+    archive
+        .validate_header_consistency()
+        .map_err(|error| format!("Java Runtime ZIP 头信息不一致：{error}"))?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err("Java Runtime 压缩包条目数量异常".to_string());
     }
@@ -2579,7 +2582,10 @@ where
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("读取 Java Runtime 压缩条目失败：{error}"))?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|error| format!("读取 Java Runtime 压缩条目名称失败：{error}"))?
+            .to_string();
         if raw_name.is_empty() {
             continue;
         }

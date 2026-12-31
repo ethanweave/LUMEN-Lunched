@@ -771,6 +771,12 @@ where
             archive_path.display()
         ))
     })?;
+    archive.validate_header_consistency().map_err(|error| {
+        ExtractFailure::Failed(format!(
+            "原生库压缩包头信息不一致 {}：{error}",
+            archive_path.display()
+        ))
+    })?;
     let mut extracted = 0_usize;
 
     for index in 0..archive.len() {
@@ -780,7 +786,10 @@ where
         let mut entry = archive
             .by_index(index)
             .map_err(|error| ExtractFailure::Failed(format!("读取压缩包条目失败：{error}")))?;
-        let raw_name = entry.name().replace('\\', "/");
+        let raw_name = entry
+            .name()
+            .map_err(|error| ExtractFailure::Failed(format!("读取压缩包条目名称失败：{error}")))?
+            .replace('\\', "/");
         if raw_name.ends_with('/') {
             continue;
         }
@@ -1199,6 +1208,46 @@ mod tests {
         let error = extract_archive(&bad_archive, &root.join("bad-target"), &[], true).unwrap_err();
         assert!(error.contains("拒绝不安全路径"));
         assert!(!root.join("escape.dll").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn zip_extraction_rejects_conflicting_local_and_central_names() {
+        let root = std::env::temp_dir().join(format!("lumen-zip-header-test-{}", now_millis()));
+        fs::create_dir_all(&root).unwrap();
+        let archive = root.join("cloaked.jar");
+        {
+            let file = File::create(&archive).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("cron_worker.sh", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"payload").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut bytes = fs::read(&archive).unwrap();
+        let central_header = bytes
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .unwrap();
+        let central_name = central_header + 46;
+        assert_eq!(
+            &bytes[central_name..central_name + "cron_worker.sh".len()],
+            b"cron_worker.sh"
+        );
+        bytes[central_name..central_name + "doc_report.pdf".len()]
+            .copy_from_slice(b"doc_report.pdf");
+        fs::write(&archive, bytes).unwrap();
+
+        let target = root.join("target");
+        let error = extract_archive(&archive, &target, &[], true).unwrap_err();
+        assert!(
+            error.contains("header inconsistency"),
+            "unexpected extraction error: {error}"
+        );
+        assert!(!target.join("cron_worker.sh").exists());
+        assert!(!target.join("doc_report.pdf").exists());
         let _ = fs::remove_dir_all(root);
     }
 
