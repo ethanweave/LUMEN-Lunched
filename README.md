@@ -2,7 +2,7 @@
 
 LUMEN 是面向 Windows 11 x64 的 Minecraft 桌面启动器，使用 Tauri 2、Rust、React、TypeScript 与 Tailwind CSS 构建。界面采用中性色设计体系和 Windows 系统字体，提供实例、Mods、整合包、下载与设置五个主页面。
 
-当前源码以 **1.3.1** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.3.0 新增自动内存 Resolver、Minecraft 原生 JVM 参数所有权与统一只读预览：新实例默认按可用物理内存自动分配，Mod 数量只提供负荷提示，实际启动前重新采样并执行压力校验；旧实例已保存的手动值原样保留。v1.3.1 是不改变界面或游戏能力的维护发行版，收紧可信签名发布门禁、最终产物校验与失败回滚，并继续通过同一 Tauri 更新链路交付。历史 0.10.0、1.0.0、1.1.0、1.2.0 与 1.3.0 发行包继续作为不可变交付保留。
+当前源码以 **1.3.1** 为产品基线，包含 Phase 2 的五页界面与 Phase 2.4A 的可靠性修复。v1.3.0 新增自动内存 Resolver、Minecraft 原生 JVM 参数所有权与统一只读预览：新实例默认按可用物理内存自动分配，Mod 数量只提供负荷提示，实际启动前重新采样并执行压力校验；旧实例已保存的手动值原样保留。v1.3.1 是不改变界面或游戏能力的维护发行版，改进最终产物校验与失败回滚，并继续通过同一 Tauri 更新链路交付；当前主分支随后明确放弃 Windows Authenticode 签名，只保留强制 Tauri 更新包签名。历史 0.10.0、1.0.0、1.1.0、1.2.0 与 1.3.0 发行包继续作为不可变交付保留。
 
 v1.2.0 修正了新建实例仍显示旧版 Minecraft 快捷项的问题，补齐 Java 25 安装入口，并接入带签名校验的 Tauri 自动更新链路；从 v1.2.0 起，使用 NSIS 安装版的可信用户会在后续版本发布时收到更新提示并可从设置页安装，v1.1.0 及更早版本仍需手动安装一次兼容更新器的版本。
 
@@ -175,35 +175,16 @@ $env:LUMEN_MICROSOFT_CLIENT_ID = "<LUMEN_APPLICATION_ID>"
 
 该值由构建环境管理，不得替换为其他启动器的应用标识；文档和 CLI 不记录具体值。
 
-更新包另使用 Tauri updater 签名，不含在 Microsoft 标识或 Windows Authenticode 证书中。发行构建环境必须提供私钥与其保护密码，脚本不会把私钥写入仓库或输出：
+更新包使用 Tauri updater 签名，不含在 Microsoft 标识中。发行构建环境必须提供私钥与其保护密码，脚本不会把私钥写入仓库或输出：
 
 ```powershell
 $env:TAURI_SIGNING_PRIVATE_KEY = "<UPDATER_PRIVATE_KEY_PATH_OR_CONTENT>"
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<UPDATER_PRIVATE_KEY_PASSWORD>"
 ```
 
-正式构建默认要求可用的受信任代码签名证书。证书必须已安装到 `CurrentUser\My` 或 `LocalMachine\My`，带私钥、未过期并具备 Code Signing EKU；通过环境变量提供其公开 SHA-1 指纹：
+本仓库当前明确不进行 Windows Authenticode 签名，不要求代码签名证书、`signtool.exe`、证书指纹、PFX 或时间戳服务。因此 Windows EXE 和 NSIS Setup EXE 仍可能触发 SmartScreen“未知发布者”提示，也可能被企业应用控制策略拦截；这属于已接受的发行信任边界，不代表 Tauri 更新校验被取消。
 
-```powershell
-$env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
-./scripts/build-release.ps1
-```
-
-脚本会定位 `signtool.exe`（也可用 `LUMEN_SIGNTOOL_PATH` 指定），使用 SHA-256 与 RFC 3161 时间戳（默认 `http://timestamp.digicert.com`，可用 `LUMEN_TIMESTAMP_URL` 覆盖）签名；时间戳令牌本身携带密码学签名，HTTP 仅用于传输。脚本在签名后、复制到发布暂存目录后以及写入最终便携目录后都要求 `Get-AuthenticodeSignature` 返回 `Valid`、签名证书指纹与指定证书一致且存在时间戳证书；最终验证失败会回滚本次刚写入的输出。仅在明确制作本地未签名构建时才可传入 `-AllowUnsigned`；不得把该构建说成已签名公开 Release。`-DryRun` 不执行签名或构建；若同时提供 `LUMEN_SIGNING_CERT_THUMBPRINT`，会预先验证证书和 `signtool.exe` 可用性。
-
-传入 `-IncludeInstaller` 时，脚本会先生成并校验主程序，使用 Tauri NSIS 封装单文件 Setup EXE，在 Authenticode 处理之后重新生成绑定应用版本的 updater `.sig`，并写出便携 ZIP、版本化 `latest-<version>.json`（发布时以同字节资产名 `latest.json` 上传）与联合校验文件。当前环境没有可信代码签名证书，因此 v1.3.0 与 v1.3.1 的 EXE 和 Setup EXE 仍明确标记为 Windows Authenticode `NotSigned`；这不影响独立校验的 Tauri 更新包签名。
-
-### 手动 Authenticode 签名工作流
-
-`.github/workflows/signed-release.yml` 提供默认关闭的手动签名发布入口。维护者先在受保护的 GitHub Environment `authenticode-signing` 中配置所需机密，再对已存在的版本标签手动运行 `Signed Release`。工作流先确认标签提交与 `package.json` 版本一致，再临时导入证书执行完整发布构建；`signtool.exe` 使用 SHA-256 与 RFC 3161 时间戳。完成主程序与 NSIS Setup EXE 的签名后，它会重新校验可信状态、签名者指纹与时间戳，并把 6 个发布资产整理为 Actions artifact（含同字节的 `latest.json`），不会自动覆盖标签或公开 Release。
-
-该 Environment 需要的 secrets：
-
-- `LUMEN_MICROSOFT_CLIENT_ID`：LUMEN 的公开 Microsoft 应用标识。
-- `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：仓库外保存的更新私钥文件内容与保护密码。
-- `LUMEN_SIGNING_PFX_BASE64` 与 `LUMEN_SIGNING_PFX_PASSWORD`：受信任 Code Signing 证书及其私钥、证书链导出的 PKCS#12（PFX）文件 Base64 与密码。
-
-可选 Environment variable `LUMEN_TIMESTAMP_URL` 可覆盖默认时间戳服务。工作流在 `always()` 清理步骤中删除临时 PFX 与运行器证书，私钥内容不写入仓库、日志或 artifact。artifact 由维护者复核校验和与签名状态后再上传到对应 GitHub Release；当前仓库尚未配置该 Environment、证书 Secret 或受信任证书，所以它不会把现有 v1.3.0 或 v1.3.1 提交变成签名发布。
+`-DryRun` 不执行构建，只检查版本一致性、必需构建输入并列出计划输出；已有同名产物仍会给出拒绝覆盖的警告。传入 `-IncludeInstaller` 时会生成主程序与 Tauri NSIS 单文件 Setup EXE，使用仓库外的更新私钥生成绑定应用版本的 updater `.sig`，再写出便携 ZIP、版本化 `latest-<version>.json`（发布时以同字节资产名 `latest.json` 上传）与联合校验文件。发布脚本不进行 Authenticode 处理，也不会自动填写或宣称 Windows 签名者身份。
 
 ## 发行与签名
 
@@ -211,7 +192,7 @@ $env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
 - v1.3.0 发行物为可直接下载运行的 `LUMEN-Launcher-1.3.0-Windows-x64-Setup.exe`、便携包 `LUMEN-Launcher-1.3.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.3.0.txt`、`latest-1.3.0.json` 与 Setup EXE 的 updater `.sig`。GitHub Release 同时保留版本化清单并上传同字节的 `latest.json`；程序固定从 `releases/latest/download/latest.json` 检查更新。
 - v1.2.0 历史发行物保留为 `LUMEN-Launcher-1.2.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.2.0-Windows-x64.zip`、未压缩便携目录、`SHA256SUMS-1.2.0.txt`、`latest-1.2.0.json` 与 Setup EXE 的 updater `.sig`，不覆盖、不修改。
 - v1.1.0 Setup EXE 是 NSIS 单文件安装器，无需单独下载 WebView2Loader.dll；便携 ZIP 解压后需保持 `lumen-launcher.exe` 与 `WebView2Loader.dll` 同目录。
-- 当前仓库和环境没有受信任的 Windows 代码签名证书，v1.3.0 与 v1.3.1 便携 EXE 和 Setup EXE 的 Authenticode 状态均为 `NotSigned`。Tauri updater 签名正常启用且拒绝未签名或版本不匹配的更新包，但不得把这两个版本描述为已通过 Authenticode 签名。
+- 当前发布策略明确不进行 Windows Authenticode 签名，v1.3.0 与 v1.3.1 便携 EXE 和 Setup EXE 的 Authenticode 状态均为 `NotSigned`。Tauri updater 签名正常启用且拒绝未签名或版本不匹配的更新包，但不得把这两个版本描述为已通过 Authenticode 签名。
 - v1.1.0 历史发行物保留为 `LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`、`LUMEN-Launcher-1.1.0-Windows-x64.zip`、便携目录与 `SHA256SUMS-1.1.0.txt`，不覆盖、不修改；其 Setup EXE 的 SHA-256 为 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`，便携 ZIP 的 SHA-256 为 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`。
 - v1.0.0 历史发行物保留为 `LUMEN-Launcher-1.0.0-Windows-x64/`、`LUMEN-Launcher-1.0.0-Windows-x64.zip` 与 `SHA256SUMS-1.0.0.txt`，不覆盖、不修改。
 - v1.0.0 EXE 大小 `31,489,536` 字节，SHA-256 为 `c451d5fdc8ed8a4e26253fca18e511b6aeccc960fd06511f15e86c8c8819c03e`；ZIP 大小 `9,667,482` 字节，SHA-256 为 `2d469fafa9c310c590e6aa96e76abd88cc5df37767b03bfe73df95286acb0451`。
@@ -219,17 +200,17 @@ $env:LUMEN_SIGNING_CERT_THUMBPRINT = "<CODE_SIGNING_CERT_THUMBPRINT>"
 - v1.0.0 仅包含未签名便携包，未生成 MSI/NSIS 安装器；该历史事实保持不变。
 - 历史 0.10.0/Phase 2 交付物继续使用 `LUMEN-Launcher-0.10.0-Phase2-Windows-x64*` 与 `SHA256SUMS-0.10.0-Phase2.txt`，其 `9,532,791` 字节 ZIP、`0.10.0` 版本与 `NotSigned` 状态保持不变。
 - `outputs/` 中既有的 0.9.0、0.10.0、0.10.0-final 与 0.10.0-Phase2 发行物属于不可变历史交付，不应覆盖或原地改写。
-- `scripts\build-release.ps1` 会校验 `package.json`、`src-tauri\Cargo.toml` 与 `src-tauri\tauri.conf.json` 版本一致，要求构建环境提供 `LUMEN_MICROSOFT_CLIENT_ID`，`-IncludeInstaller` 还要求 `TAURI_SIGNING_PRIVATE_KEY`；默认强制 trusted Authenticode 签名并验证 `Valid`，先写入 `work/` 暂存目录，全部构建、签名、许可与打包成功后才移入 `outputs/`，并拒绝覆盖已有产物。Setup EXE 的 updater 签名总是由同一私钥重新生成，清单签名与安装器字节及版本绑定；失败时只清理本次创建的暂存或未发布产物；只有显式 `-AllowUnsigned` 才跳过 Authenticode 签名门禁。
+- `scripts\build-release.ps1` 会校验 `package.json`、`src-tauri\Cargo.toml` 与 `src-tauri\tauri.conf.json` 版本一致，要求构建环境提供 `LUMEN_MICROSOFT_CLIENT_ID`，`-IncludeInstaller` 还要求 `TAURI_SIGNING_PRIVATE_KEY`；发布流程明确不应用 Authenticode 签名，先写入 `work/` 暂存目录，全部构建、许可、更新签名与打包成功后才移入 `outputs/`，并拒绝覆盖已有产物。Setup EXE 的 updater 签名总是由同一私钥重新生成，清单签名与安装器字节及版本绑定；失败时只清理本次创建的暂存或未发布产物。
 - `scripts\generate-third-party-licenses.ps1` 按 Windows x64 锁定依赖生成完整许可正文；当前基线覆盖 303 个 Rust 外部包、9 个前端生产依赖与 205 份规范化去重正文。缺失许可文件的 5 份上游回退正文已固定在 `licenses/upstream/`，生成过程校验规范化正文 SHA-256 且不访问网络。
 - 发布脚本生成并核验本机发行资产，但不会自行创建 Git 提交、标签或 GitHub Release；正式发布前仍需确认目标版本与同名资产未被发布或覆盖。
 
 ## 当前边界
 
 - 不支持 NeoForge、CurseForge 与其他加载器生态。
-- Windows 安装器当前只提供 NSIS Setup EXE，不提供 MSI；安装器与便携包均未进行 Authenticode 签名，但 Tauri updater 包签名强制启用。
+- Windows 安装器当前只提供 NSIS Setup EXE，不提供 MSI；安装器与便携包均明确不进行 Authenticode 签名，但 Tauri updater 包签名强制启用。
 - 整合包更新期间切换 Forge Loader 的安装器，以及 Fabric/Quilt Loader、前置 Vanilla 下载、元数据读取和依赖下载复用同一取消令牌；取消后会释放操作锁并恢复更新前的实例状态。
 - v1.3.0 已使用现有 Windows 凭据完成真实正版账号恢复，并通过 Microsoft OAuth、Xbox Live、XSTS、Minecraft Services 与档案校验；全新的 Microsoft 交互登录仍需账号持有人在官方页面完成验证码或安全确认，不能由自动化代替。
-- 受信任 Authenticode 签名仍需要有效证书及其私钥；手动签名工作流和本地门禁已就绪，但在配置证书前不会生成或宣称已签名 Release。
+- 当前主分支不提供 Authenticode 签名工作流或证书 Secret；若未来改变发行策略，需要重新设计受保护的云端或硬件签名流程，不能恢复已删除的 PFX Secret 方案。
 - 不支持跨 Minecraft 版本或跨加载器原地迁移整合包，也不支持整合包自动备份的一键恢复界面。
 - 当前交付不包含资源包、Shader、世界存档或独立概览详情页；Mods、整合包、下载、账号、Java 与诊断能力分别位于现有页面和启动窗口。
 - 当前普通实例弹窗不提供新的手动内存滑条或 GC 预设选择器；已保存的旧手动内存值继续只读保留。带能力探测的 ZGC、分代 ZGC 与 G1 调优界面属于后续可选能力，不属于当前交付。

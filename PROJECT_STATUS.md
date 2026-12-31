@@ -3,7 +3,7 @@
 ## 当前基线
 
 - 产品基线版本：`1.3.1`。
-- 当前开发阶段：在 Phase 2 五页界面、Phase 2.4A 可靠性修复与 v1.2.0 自动更新链路基础上，v1.3.0 接入自动内存 Resolver、Minecraft 原生 JVM 参数治理和统一只读预览；v1.3.1 是发布工程维护版本，不改变界面、账号、下载或游戏启动行为。v1.3.1 提供 Windows x64 Setup EXE、便携 ZIP、校验清单与静态更新清单；Windows Authenticode 仍未签名。
+- 当前开发阶段：在 Phase 2 五页界面、Phase 2.4A 可靠性修复与 v1.2.0 自动更新链路基础上，v1.3.0 接入自动内存 Resolver、Minecraft 原生 JVM 参数治理和统一只读预览；v1.3.1 是发布工程维护版本，不改变界面、账号、下载或游戏启动行为。v1.3.1 提供 Windows x64 Setup EXE、便携 ZIP、校验清单与静态更新清单；当前主分支明确放弃 Windows Authenticode 签名，只强制保留 Tauri 更新包签名。
 - `v1.2.0` 及其更早发行物保持为不可变历史交付；仓库外的同一把更新私钥继续用于 v1.3.0 与 v1.3.1 的 Tauri 更新包签名。GitHub Release 资产状态以仓库 Releases 为准。
 - 当前界面包含实例、Mods、整合包、下载与设置五个主页面。
 - 当前源码没有新增 Mock 页面或演示实例；首次启动的实例库为空。
@@ -146,13 +146,13 @@
 - 自动更新验收关闭测试进程后，原有 `C:\Lumen Launcher` 的 3 个文件、原始 `%APPDATA%\com.lumen.launcher` 的 4 个文件、原始 `%LOCALAPPDATA%\com.lumen.launcher` 的 290 个文件均按路径、大小、修改时间与 SHA-256 逐项核对一致；两个快捷方式、卸载登记和产品登记也精确恢复，无 Lumen 进程残留。测试生成的隔离数据与更新后的测试副本保留在忽略目录 `work/update-ui-20261230-1723/`，不进入仓库交付。
 - v1.3.0 发布提交 `61dda50` 的 GitHub Actions Windows CI（run `52799694352`）已完成并成功；`verify-windows` 作业覆盖前端测试、TypeScript、Vite、fmt、Clippy 严格模式、Rust 测试、离线许可证生成、Tauri Release、发布脚本预演与空白检查。
 - 使用公开 v1.3.0 便携包与隔离 AppData 副本完成了真实正版账号恢复验收：应用读取现有 Windows Credential Manager 条目，真实完成 Microsoft OAuth Token 刷新、Xbox Live、XSTS、Minecraft Services 与 Minecraft Profile 校验；隔离界面显示“Minecraft 正版已验证”及四项链路勾选，隔离账号元数据中的认证与档案时间同步推进。应用按正常刷新规则可能轮换 Windows 凭据管理器中的 Refresh Token，全程未读取、打印或写入日志。验收后原始 `%APPDATA%\com.lumen.launcher` 的 5 个文件与 `%LOCALAPPDATA%\com.lumen.launcher` 的 319 个文件按路径、大小、修改时间与 SHA-256 精确恢复，Windows 凭据条目仍存在且无 Lumen 进程残留；证据保存在忽略目录 `work/auth-restore-20261230-1800/auth-acceptance.json`。本次验证的是“已保存正版凭据恢复”，不是全新的交互式登录，后者仍需账号持有人在 Microsoft 官方页面完成安全确认。
-- 新增 `.github/workflows/signed-release.yml` 手动受保护签名工作流：只接受已存在且与项目版本一致的版本标签，在 `authenticode-signing` Environment 中临时导入 PKCS#12 证书，运行默认门禁的完整发布构建，校验 EXE/Setup EXE 的可信 Authenticode、签名者指纹与 RFC 3161 时间戳，整理含同字节 `latest.json` 的 6 个发布资产为 Actions artifact，并在 `always()` 中清理临时 PFX 与运行器证书。`scripts/build-release.ps1` 在签名后、复制到发布暂存目录后以及写入最终便携目录后均执行相同校验，最终验证失败时会回滚本次输出；`-DryRun` 指定证书指纹时也会验证证书与 `signtool.exe` 前置条件。工作流不会自动创建或覆盖公开 Release。
-- 当前仓库与 GitHub 仍未配置 Environment、证书 Secret 或受信任 Code Signing 证书，因此上述工作流只完成了工程准备，未生成签名构建；已发布的 v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
+- 当时新增了 `.github/workflows/signed-release.yml` 手动受保护签名工作流：只接受已存在且与项目版本一致的版本标签，在 `authenticode-signing` Environment 中临时导入 PKCS#12 证书，运行默认门禁的完整发布构建，校验 EXE/Setup EXE 的可信 Authenticode、签名者指纹与 RFC 3161 时间戳，整理含同字节 `latest.json` 的 6 个发布资产为 Actions artifact，并在 `always()` 中清理临时 PFX 与运行器证书。该认证方法不符合 2023 年起公共代码签名私钥必须由硬件或托管 HSM 保护的要求，当前主分支已移除该工作流和全部 PFX 配置。
+- 在删除该工作流前，仓库与 GitHub 仍未配置 Environment、证书 Secret 或受信任 Code Signing 证书，因此上述工作流只完成了工程准备，未生成签名构建；已发布的 v1.3.0 EXE/Setup EXE 仍为 `NotSigned`，Tauri updater 签名与 Authenticode 是两套独立机制。
 
 ### v1.3.1 发布工程维护与可更新发行
 
 - `v1.3.0..v1.3.1` 没有修改 `src/` 或 `src-tauri/src/` 下的产品行为；界面、账号、下载、自动内存与游戏启动源码保持一致，差异限于版本字段、发布与签名工作流、发布脚本及项目文档。
-- `scripts/build-release.ps1` 在签名后、写入发布暂存目录后与写入最终便携目录后均校验 Authenticode `Valid`、证书指纹和时间戳；最终校验失败会回滚本次输出。`.github/workflows/signed-release.yml` 使用默认关闭的手动入口与受保护 `authenticode-signing` Environment，导入证书后立即登记待清理指纹，并在 `always()` 中清理临时 PFX 与证书。
+- `v1.3.1` 发布时，`scripts/build-release.ps1` 曾在签名后、写入发布暂存目录后与写入最终便携目录后校验 Authenticode `Valid`、证书指纹和时间戳，`.github/workflows/signed-release.yml` 使用受保护 `authenticode-signing` Environment 并清理临时 PFX 与证书；当前主分支已明确放弃 Authenticode 签名并删除这两部分实现。
 - 提交 `f5f59ad` 的 GitHub Actions Windows CI（run `52811178700`）通过；当前工作区随后完成 `v1.3.1` 发布构建，失败回滚与缺失证书 fail-closed 预演均符合预期。
 - `v1.3.1` 本地发布门禁完整通过：前端 `6` 个文件、`22` 个用例，TypeScript、Vite、`cargo fmt --check`、Clippy `-D warnings`、Rust 全量目标测试 `178 passed / 0 failed / 11 ignored`、Tauri Release、NSIS 封装、第三方许可生成（`303` 个 Rust 包、`9` 个 npm 包、`205` 份去重正文）与 ZIP 打包全部成功。Vite 仅保留既有 `@tauri-apps/api/core` 动态/静态混合导入提示。
 - 使用仓库外更新私钥和既有公开 Microsoft 应用标识生成 `v1.3.1` 便携 ZIP、NSIS Setup EXE、绑定 `1.3.1` 的 updater `.sig`、`latest-1.3.1.json` 与联合校验文件；因为本机仍无受信任证书，本次显式使用 `-AllowUnsigned`，主 EXE 与 Setup EXE 的 Authenticode 均为 `NotSigned`。
@@ -166,7 +166,9 @@
 
 ## 发行与签名状态
 
-- 当前没有可用的受信任代码签名证书，GitHub Environment 与证书 Secret 均未建立；发布脚本与手动签名工作流均已设置默认签名门禁，不会在未提供证书且未显式 `-AllowUnsigned` 时完成正式构建。
+- 当前发布策略明确为未进行 Windows Authenticode 签名：`.github/workflows/signed-release.yml` 已删除，`scripts/build-release.ps1` 不再接受证书指纹、PFX、`signtool.exe` 或时间戳配置，也不再需要 `-AllowUnsigned`。Windows EXE 与 Setup EXE 的 Authenticode 状态保持 `NotSigned`，可能触发 SmartScreen“未知发布者”提示或被企业应用控制策略拦截；这是已接受的发行信任边界，不是游戏功能或自动更新故障。
+- Tauri 更新包签名继续强制启用：`scripts/build-release.ps1 -IncludeInstaller` 仍要求仓库外更新私钥，并为 Setup EXE 生成绑定版本的 `.sig` 与 `latest.json`；取消 Authenticode 不会取消更新包的完整性校验、版本绑定或签名校验。
+- 上述收敛已通过 PowerShell AST 解析与发布脚本 `-DryRun -IncludeInstaller`；前端 `6` 个文件、`22` 个用例，TypeScript、Vite、`cargo fmt --check`、Clippy `-D warnings`、Rust 全量目标测试 `178 passed / 0 failed / 11 ignored`、Tauri Release、CI YAML 解析与 `git diff --check` 均通过。现有 v1.3.1 EXE、ZIP、Setup EXE 与 `latest-1.3.1.json` 的 SHA-256 与发行记录一致，未被本轮修改。
 - v1.0.0 资产仍对应 `main` 的 `94ef1ad` 提交并保持不可变；v1.1.0 使用独立提交、标签和发行物，不原地覆盖 `v1.0.0`。
 - v1.1.0 便携目录：`outputs/LUMEN-Launcher-1.1.0-Windows-x64/`；ZIP：`outputs/LUMEN-Launcher-1.1.0-Windows-x64.zip`（`9,766,221` 字节，SHA-256 `ab9430283649a16547debd65eae1e57e3a41444a4f86ee566229aed749064b39`）；Setup EXE：`outputs/LUMEN-Launcher-1.1.0-Windows-x64-Setup.exe`（`6,280,179` 字节，SHA-256 `74f978a43d0a6a6bd5fb9797b678cddd939f2553099b3f4609beb1404476a723`）；校验清单：`outputs/SHA256SUMS-1.1.0.txt`。
 - v1.1.0 主 EXE：`31,956,480` 字节，SHA-256 `341a4ec85a0babd2aa1346b3a4900f2117e2999166a2b944a24238246fafe0f7`；ZIP 解压后的 7 个文件与便携目录逐文件 SHA-256 一致。Setup EXE 的 Authenticode 为 `NotSigned`，可单文件安装；便携 ZIP 的 EXE 与 DLL 必须保存在同一目录。
@@ -186,7 +188,7 @@
 - Phase 2 EXE 大小 `31,683,584` 字节，SHA-256 为 `e90ffb6bb616523965ba10c5398599158f02994592205a7432717c46235551ce`；ZIP SHA-256 为 `76adcef9972c86462db146480b265292db86aa35ee1136162ba628bf3cd57760`。
 - 解压版 Phase 2 EXE 的 Authenticode 状态为 `NotSigned`；本次为未签名交付包，不得标记为已签名 Release。
 - 既有 `outputs/LUMEN-Launcher-0.9.0-Windows-x64.zip`、`outputs/LUMEN-Launcher-0.10.0-Windows-x64*`、`outputs/LUMEN-Launcher-0.10.0-Phase2-Windows-x64*` 与既有校验文件保持不变。
-- 后续若需发布已签名安装包，必须先获得受信任 Windows 代码签名证书及对应私钥，在受保护的 `authenticode-signing` Environment 中配置文档列出的 secrets，再对新的不可变版本标签运行 `Signed Release`；输出经人工复核签名、时间戳与校验和后发布，不复用或覆盖已发布资产。
+- 当前不再提供或计划使用旧的 PFX 签名发布入口。若未来重新引入 Windows 签名，必须改用符合现行 CA/B Forum 规则的云端或硬件 HSM 签名流程，重新设计受保护工作流；不得恢复可导出 PFX，也不得改写任何已经发布的资产。
 
 ## 当前边界
 
